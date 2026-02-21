@@ -10,3 +10,6 @@ __pycache__/
 *.env
 *.env.*
 deploy/systemd/i2c-fl.env
+
+# Mais on versionne les fichiers d'exemple
+!*.env.example
