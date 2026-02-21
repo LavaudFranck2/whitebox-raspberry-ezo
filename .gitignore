@@ -5,3 +5,8 @@
 # Python
 __pycache__/
 *.pyc
+
+# Fichiers d'environnement (potentiellement secrets)
+*.env
+*.env.*
+deploy/systemd/i2c-fl.env

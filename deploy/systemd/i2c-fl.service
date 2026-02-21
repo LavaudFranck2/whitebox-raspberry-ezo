@@ -1,0 +1,28 @@
+[Unit]
+Description=I2C EZO polling + Fibaro HC2 push
+# Attend que le réseau soit "online" avant de démarrer (utile pour joindre la HC2)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root
+ExecStart=/usr/bin/python3 /root/i2c-FL.py
+
+# Si le script crashe, systemd le relance automatiquement
+Restart=on-failure
+RestartSec=5
+
+# Variables d'environnement (HC2_HOST / HC2_USERNAME / HC2_PASSWORD, timings, etc.)
+# Ce fichier doit être protégé (chmod 600) car il peut contenir un mot de passe.
+EnvironmentFile=-/etc/default/i2c-fl
+
+# Logs dans journald :
+# - suivre en direct : journalctl -u i2c-fl.service -f
+# - derniers logs :   journalctl -u i2c-fl.service -n 200
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
