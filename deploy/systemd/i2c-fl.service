@@ -1,11 +1,13 @@
 [Unit]
-Description=I2C EZO polling + Fibaro HC2 push
-# Attend que le réseau soit "online" avant de démarrer (utile pour joindre la HC2)
+Description=I2C EZO polling + Fibaro HC3 push
+# Attend que le réseau soit "online" avant de démarrer (utile pour joindre la HC3)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+# Type=notify : le script signale "READY=1" quand il est prêt et pingue le
+# watchdog à chaque cycle (voir _sd_notify dans i2c-FL.py).
+Type=notify
 User=root
 WorkingDirectory=/root
 ExecStart=/usr/bin/python3 /root/i2c-FL.py
@@ -14,8 +16,13 @@ ExecStart=/usr/bin/python3 /root/i2c-FL.py
 Restart=on-failure
 RestartSec=5
 
-# Variables d'environnement (HC2_HOST / HC2_USERNAME / HC2_PASSWORD, timings, etc.)
-# Ce fichier doit être protégé (chmod 600) car il peut contenir un mot de passe.
+# Watchdog : si le process ne pingue pas dans ce délai (boucle figée sur une
+# lecture I2C par ex.), systemd le tue et le redémarre. Le cycle fait ~10s,
+# on laisse une marge confortable.
+WatchdogSec=60
+
+# Variables d'environnement (HC3_HOST / HC3_USERNAME / HC3_PASSWORD, timings,
+# étalonnage). Voir /etc/default/i2c-fl (à protéger : chmod 600).
 EnvironmentFile=-/etc/default/i2c-fl
 
 # Logs dans journald :
