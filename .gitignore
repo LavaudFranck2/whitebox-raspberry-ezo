@@ -1,25 +1,3 @@
-# Created by .ignore support plugin (hsz.mobi)
-.gitignore
-.idea/
-
-# Python
+*.bak.*
 __pycache__/
 *.pyc
-
-# Fichiers d'environnement (potentiellement secrets)
-*.env
-*.env.*
-deploy/systemd/i2c-fl.env
-
-# Mais on versionne les fichiers d'exemple
-!*.env.example
-
-# Sauvegardes horodatées manuelles (git fait office d'historique)
-*.BAK
-*.BAK.*
-*.BAK*
-
-# Fichiers générés au runtime
-OutputTinTout.txt
-i2c-FL.log
-i2c-FL.log.*

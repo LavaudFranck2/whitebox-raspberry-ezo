@@ -31,6 +31,38 @@ Variables d'environnement (via /etc/default/i2c-fl en systemd)
   a la normale (optionnel ; si absent, alerte seulement dans les logs)
 - I2C_FL_CAL_PH, I2C_FL_CAL_TIN, I2C_FL_CAL_TOUT : offsets d'étalonnage
   (optionnels ; défauts: -3.551 / -1.82 / 1.03)
+- I2C_FL_DELTA_MAX_C : ecart maximal normal |Tout - Tin| en degres C,
+  pompe en marche, avant alerte (optionnel ; defaut: 5.0)
+- HC3_DELTA_ALERT_VAR : nom d'une variable globale HC3 mise a 1 quand
+  l'ecart Tin/Tout depasse I2C_FL_DELTA_MAX_C pendant I2C_FL_FAIL_ALERT
+  cycles consecutifs (pompe en marche), 0 au retour a la normale
+  (optionnel ; si absent, alerte seulement dans les logs)
+- HC3_PUMP_DEVICE_ID : ID de l'accessoire HC3 de la pompe de filtration
+  (optionnel ; defaut: 273). Utilise pour ne verifier l'ecart Tin/Tout
+  que lorsque la pompe est effectivement en marche.
+- I2C_FL_RECAL_NIGHT_START, I2C_FL_RECAL_NIGHT_END : fenetre horaire "HH:MM"
+  pendant laquelle un re-etalonnage automatique de Tout peut avoir lieu
+  (optionnels ; defauts: 01:00 / 05:00).
+- I2C_FL_RECAL_STABLE_C, I2C_FL_RECAL_STABLE_MIN : variation maximale de Tin
+  toleree (degres C) sur la duree (minutes) requise avant de considerer Tin
+  stable (optionnels ; defauts: 0.2 / 15).
+- I2C_FL_RECAL_MAX_DELTA_C : garde-fou, correction maximale (degres C) qu'un
+  re-etalonnage AUTOMATIQUE peut appliquer a Tout ; au-dela, refuse et logue
+  une erreur au lieu de masquer une sonde potentiellement en panne
+  (optionnel ; defaut: 8.0). Ne s'applique pas au re-etalonnage manuel.
+- HC3_MANUAL_RECAL_VAR : nom d'une variable globale HC3 (bouton/scene Fibaro)
+  qui, mise a 1, declenche un re-etalonnage manuel immediat de Tout (remise
+  a 0 automatique apres traitement). Optionnel ; si absent, le re-etalonnage
+  manuel est desactive.
+
+Re-etalonnage de Tout (Tin reste toujours la reference, jamais modifie)
+------------------------------------------------------------------------
+Le re-etalonnage ajuste l'offset de calibration de Tout pour qu'il colle a
+Tin, en supposant qu'a l'arret de la pompe et Tin stable, l'eau est
+stagnante et devrait presenter une temperature identique aux deux sondes.
+L'offset resultant est persiste dans /root/i2c-FL-calibration.json (survit
+aux redemarrages) et chaque evenement est trace dans /root/OutputTinTout.txt
+(lignes "REETALONNAGE_AUTO"/"REETALONNAGE_MANUEL").
 
 Note
 ----
@@ -47,6 +79,8 @@ import socket
 import sys
 import time
 import datetime
+import json
+from collections import deque
 from typing import NamedTuple, Optional, Tuple
 
 import requests
@@ -315,6 +349,84 @@ def send_HC3(variable_id, nouvelle_valeur, offset):
     # print("-------------------------------------------------")
     return HC3Result("ECHEC", nouvelle_valeur2)
 
+
+def get_pump_state(device_id):
+    # Interroge l'etat marche/arret de la pompe de filtration sur la HC3
+    # (accessoire com.fibaro.binarySwitch). Retourne True/False, ou None
+    # si l'etat n'a pas pu etre determine (config/reseau/reponse invalide).
+    username = os.getenv("HC3_USERNAME")
+    password = os.getenv("HC3_PASSWORD")
+    adresse_ip = os.getenv("HC3_HOST")
+    if not (username and password and adresse_ip and device_id):
+        return None
+
+    url = f"http://{adresse_ip}/api/devices/{device_id}"
+    try:
+        response = _HC3_SESSION.get(url, auth=(username, password), timeout=(3.0, 5.0))
+    except requests.RequestException as exc:
+        logger.warning("Erreur reseau HC3 (etat pompe %s): %s", device_id, exc)
+        return None
+
+    if response.status_code != 200:
+        logger.warning(
+            "Etat pompe HC3: status=%s device=%s body=%s",
+            response.status_code,
+            device_id,
+            (response.text or "")[:300],
+        )
+        return None
+
+    try:
+        data = response.json()
+    except ValueError:
+        logger.warning("Etat pompe HC3: reponse non-JSON (device=%s)", device_id)
+        return None
+
+    value = (data.get("properties") or {}).get("value")
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "on")
+    logger.warning("Etat pompe HC3: valeur inattendue (device=%s): %r", device_id, value)
+    return None
+
+
+def get_global_variable(name: str) -> Optional[str]:
+    # Lit la valeur (texte brut) d'une variable globale HC3. Utilise pour le
+    # declencheur de re-etalonnage manuel (HC3_MANUAL_RECAL_VAR).
+    username = os.getenv("HC3_USERNAME")
+    password = os.getenv("HC3_PASSWORD")
+    adresse_ip = os.getenv("HC3_HOST")
+    if not (username and password and adresse_ip and name):
+        return None
+
+    url = f"http://{adresse_ip}/api/globalVariables/{name}"
+    try:
+        response = _HC3_SESSION.get(url, auth=(username, password), timeout=(3.0, 5.0))
+    except requests.RequestException as exc:
+        logger.warning("Erreur reseau HC3 (lecture variable %s): %s", name, exc)
+        return None
+
+    if response.status_code != 200:
+        logger.warning("Lecture variable HC3 %s: status=%s", name, response.status_code)
+        return None
+
+    try:
+        data = response.json()
+    except ValueError:
+        logger.warning("Lecture variable HC3 %s: reponse non-JSON", name)
+        return None
+
+    return data.get("value")
+
+
+def _read_hc3_bool(name: str) -> bool:
+    value = get_global_variable(name)
+    if value is None:
+        return False
+    return str(value).strip().lower() in ("1", "true", "on")
+
+
 def print_devices(device_list, device):
     for i in device_list:
         if(i == device):
@@ -406,6 +518,118 @@ def _order_devices(device_list: list) -> list:
     return ordered
 
 
+_CALIBRATION_STATE_PATH = "/root/i2c-FL-calibration.json"
+
+
+def _load_calibration_state() -> Optional[dict]:
+    # Etat de re-etalonnage (offset Tout courant, historique) persiste sur
+    # disque : survit aux redemarrages du service/de la machine.
+    try:
+        with open(_CALIBRATION_STATE_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        logger.warning("Etat de calibration illisible (%s): %s", _CALIBRATION_STATE_PATH, exc)
+        return None
+
+
+def _save_calibration_state(tout_offset: float, reason: str, heure_actuelle: str) -> None:
+    # Ecriture atomique (fichier temporaire + remplacement) pour ne jamais
+    # laisser un fichier d'etat a moitie ecrit en cas de coupure.
+    state = _load_calibration_state() or {}
+    history = state.get("history", [])
+    history.append({"date": heure_actuelle, "reason": reason, "tout_offset": tout_offset})
+    state["tout_offset"] = tout_offset
+    state["last_recal_date"] = datetime.datetime.now().date().isoformat()
+    state["history"] = history[-20:]
+    tmp_path = _CALIBRATION_STATE_PATH + ".tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2)
+        os.replace(tmp_path, _CALIBRATION_STATE_PATH)
+    except OSError as exc:
+        logger.error("Impossible d'ecrire l'etat de calibration (%s): %s", _CALIBRATION_STATE_PATH, exc)
+
+
+def _parse_hhmm(text: str, default_hour: int, default_minute: int) -> datetime.time:
+    try:
+        hh, mm = text.strip().split(":")
+        return datetime.time(int(hh), int(mm))
+    except (ValueError, AttributeError, TypeError):
+        return datetime.time(default_hour, default_minute)
+
+
+def _in_night_window(now_dt: datetime.datetime, start_str: str, end_str: str) -> bool:
+    # Fenetre [start, end] ; gere le cas ou elle chevauche minuit (start > end).
+    start = _parse_hhmm(start_str, 1, 0)
+    end = _parse_hhmm(end_str, 5, 0)
+    now_t = now_dt.time()
+    if start <= end:
+        return start <= now_t <= end
+    return now_t >= start or now_t <= end
+
+
+def _is_tin_stable(history, window_s: float, max_delta_c: float) -> bool:
+    # Stable si l'historique couvre au moins `window_s` secondes et que
+    # l'ecart max-min sur cette fenetre reste sous `max_delta_c`.
+    if not history:
+        return False
+    oldest_ts = history[0][0]
+    newest_ts = history[-1][0]
+    if (newest_ts - oldest_ts) < window_s:
+        return False
+    values = [v for _, v in history]
+    return (max(values) - min(values)) <= max_delta_c
+
+
+def _perform_recalibration(
+    etalonnage: list,
+    tin_calibree: float,
+    tout_calibree: float,
+    reason: str,
+    max_delta_c: float,
+    enforce_max: bool,
+    heure_actuelle: str,
+) -> bool:
+    # Recale Tout sur Tin (Tin reste la reference, jamais modifie ici).
+    # enforce_max=True (mode auto) : refuse une correction demesuree (garde-fou
+    # anti-masquage d'une sonde reellement en panne). enforce_max=False (mode
+    # manuel) : applique toujours, l'utilisateur ayant explicitement demande
+    # le re-etalonnage a un instant qu'il juge approprie.
+    ancien = etalonnage[2]
+    correction = tin_calibree - tout_calibree
+    nouveau = ancien + correction
+    if enforce_max and abs(correction) > max_delta_c:
+        logger.error(
+            "Re-etalonnage %s refuse: correction %.2f C depasse le seuil de securite %.2f C "
+            "(Tin=%.2f Tout=%.2f). Verifier la sonde Tout.",
+            reason,
+            correction,
+            max_delta_c,
+            tin_calibree,
+            tout_calibree,
+        )
+        return False
+
+    etalonnage[2] = nouveau
+    logger.warning(
+        "RE-ETALONNAGE %s de Tout: offset %.3f -> %.3f (correction %.2f C, Tin=%.2f Tout_avant=%.2f)",
+        reason,
+        ancien,
+        nouveau,
+        correction,
+        tin_calibree,
+        tout_calibree,
+    )
+    measure_logger.info(
+        "%s REETALONNAGE_%s Tout: %.3f -> %.3f (Tin=%.2f Tout_avant=%.2f correction=%+.2f)"
+        % (heure_actuelle, reason, ancien, nouveau, tin_calibree, tout_calibree, correction)
+    )
+    _save_calibration_state(nouveau, reason, heure_actuelle)
+    return True
+
+
 def main():
 
     _setup_logging()
@@ -425,6 +649,18 @@ def main():
 
     # Etalonnage [PH, Tin, Tout], surchargeable par variables d'environnement.
     etalonnage = _load_etalonnage()
+
+    # Etat de re-etalonnage persiste (survit aux redemarrages) : si un
+    # re-etalonnage (auto ou manuel) a deja eu lieu, l'offset Tout qui en
+    # resulte prend le pas sur I2C_FL_CAL_TOUT.
+    calibration_state = _load_calibration_state()
+    if calibration_state and calibration_state.get("tout_offset") is not None:
+        etalonnage[2] = float(calibration_state["tout_offset"])
+        logger.info(
+            "Etalonnage Tout restaure depuis l'etat persiste (%s): %.3f",
+            _CALIBRATION_STATE_PATH,
+            etalonnage[2],
+        )
 
     device = device_list[0]
 
@@ -469,13 +705,54 @@ def main():
         fail_alert = 1
     alert_var = os.getenv("HC3_ALERT_VAR")  # None => pas d'envoi HC3
 
+    # Seuil d'ecart Tin/Tout (pompe en marche) : au-dela, ce n'est plus du
+    # bruit de mesure mais probablement un probleme physique (sonde hors de
+    # l'eau, absence de debit, etc.).
+    try:
+        delta_max_c = float(os.getenv("I2C_FL_DELTA_MAX_C", "5"))
+    except ValueError:
+        delta_max_c = 5.0
+    delta_alert_var = os.getenv("HC3_DELTA_ALERT_VAR")  # None => pas d'envoi HC3
+    pump_device_id = os.getenv("HC3_PUMP_DEVICE_ID", "273")
+
+    # --- Re-etalonnage de Tout (Tin reste la reference) ---
+    # Fenetre nocturne pendant laquelle un re-etalonnage automatique peut
+    # avoir lieu, si la pompe est a l'arret et Tin stable.
+    recal_night_start = os.getenv("I2C_FL_RECAL_NIGHT_START", "01:00")
+    recal_night_end = os.getenv("I2C_FL_RECAL_NIGHT_END", "05:00")
+    try:
+        recal_stable_c = float(os.getenv("I2C_FL_RECAL_STABLE_C", "0.2"))
+    except ValueError:
+        recal_stable_c = 0.2
+    try:
+        recal_stable_min = float(os.getenv("I2C_FL_RECAL_STABLE_MIN", "15"))
+    except ValueError:
+        recal_stable_min = 15.0
+    # Garde-fou : une correction plus grande que ce seuil n'est pas appliquee
+    # automatiquement (probable panne sonde plutot que derive de calibrage).
+    try:
+        recal_max_delta_c = float(os.getenv("I2C_FL_RECAL_MAX_DELTA_C", "8"))
+    except ValueError:
+        recal_max_delta_c = 8.0
+    # Variable globale HC3 optionnelle : mise a 1 par l'utilisateur (bouton/
+    # scene Fibaro) pour declencher un re-etalonnage manuel immediat.
+    manual_recal_var = os.getenv("HC3_MANUAL_RECAL_VAR")
+
     logger.info(
-        "Polling configure interval=%ss ezo_wait=%ss file_interval=%ss samples=%d fail_alert=%d",
+        "Polling configure interval=%ss ezo_wait=%ss file_interval=%ss samples=%d fail_alert=%d delta_max=%.2fC pump_device=%s recal_night=%s-%s recal_stable=%.2fC/%.0fmin recal_max_delta=%.2fC manual_var=%s",
         poll_interval_s,
         ezo_wait_s,
         file_interval_s,
         samples,
         fail_alert,
+        delta_max_c,
+        pump_device_id,
+        recal_night_start,
+        recal_night_end,
+        recal_stable_c,
+        recal_stable_min,
+        recal_max_delta_c,
+        manual_recal_var or "aucune",
     )
     if poll_interval_s < ezo_wait_s:
         print(
@@ -492,6 +769,15 @@ def main():
     # mesure valide) pour l'alerte de panne prolongee.
     fail_streak = {1: 0, 2: 0, 3: 0}
     alert_active = {1: False, 2: False, 3: False}
+    # Suivi de l'alerte d'ecart Tin/Tout (cycles consecutifs hors plage,
+    # pompe en marche uniquement).
+    delta_alert_streak = 0
+    delta_alert_active = False
+    # Historique glissant de Tin calibree (horodatage, valeur) pour juger de
+    # la stabilite avant un re-etalonnage automatique.
+    tin_history = deque()
+    # Empeche plusieurs re-etalonnages automatiques la meme nuit.
+    last_auto_recal_date = calibration_state.get("last_recal_date") if calibration_state else None
 
     # Signale a systemd que le service est pret (Type=notify).
     _sd_notify("READY=1")
@@ -699,6 +985,90 @@ def main():
                         c = resp.value
                     else:
                         print("\t-----> Sonde trouvee non referencee '%s' !?!" % ID_Sonde)
+
+                # --- Alerte ecart Tin/Tout anormal (pompe en marche uniquement) ---
+                # A l'arret, l'eau ne circule plus : un grand ecart est normal (pas
+                # de brassage). L'anomalie n'a de sens que pompe en marche.
+                pump_on = get_pump_state(pump_device_id)
+                if pump_on and b is not None and c is not None:
+                    delta_tin_tout = c - b
+                    if abs(delta_tin_tout) > delta_max_c:
+                        delta_alert_streak += 1
+                        if delta_alert_streak >= fail_alert and not delta_alert_active:
+                            delta_alert_active = True
+                            logger.error(
+                                "ALERTE ecart Tin/Tout anormal (pompe en marche): %.2f C (seuil %.2f C) Tin=%.2f Tout=%.2f",
+                                delta_tin_tout,
+                                delta_max_c,
+                                b,
+                                c,
+                            )
+                            if delta_alert_var:
+                                send_HC3(delta_alert_var, "1", 0)
+                    else:
+                        if delta_alert_active:
+                            logger.info(
+                                "Ecart Tin/Tout revenu dans la plage normale: %.2f C",
+                                delta_tin_tout,
+                            )
+                            if delta_alert_var:
+                                send_HC3(delta_alert_var, "0", 0)
+                        delta_alert_streak = 0
+                        delta_alert_active = False
+                else:
+                    # Pompe a l'arret (ou etat inconnu) : ecart non surveille.
+                    if delta_alert_active:
+                        logger.info("Pompe arretee/etat inconnu: alerte ecart Tin/Tout levee")
+                        if delta_alert_var:
+                            send_HC3(delta_alert_var, "0", 0)
+                    delta_alert_streak = 0
+                    delta_alert_active = False
+
+                # --- Re-etalonnage de Tout (Tin reste la reference) ---
+                # Automatique (nuit, pompe a l'arret, Tin stable) ou manuel
+                # (variable HC3 dediee), avec garde-fou anti-correction aberrante.
+                now_dt = datetime.datetime.now()
+                if water_temp is not None:
+                    tin_history.append((cycle_start, water_temp))
+                cutoff = cycle_start - (recal_stable_min * 60.0)
+                while tin_history and tin_history[0][0] < cutoff:
+                    tin_history.popleft()
+
+                manual_requested = bool(manual_recal_var) and _read_hc3_bool(manual_recal_var)
+
+                if manual_requested and b is not None and c is not None:
+                    applied = _perform_recalibration(
+                        etalonnage,
+                        b,
+                        c,
+                        reason="MANUEL",
+                        max_delta_c=recal_max_delta_c,
+                        enforce_max=False,
+                        heure_actuelle=heure_actuelle,
+                    )
+                    if applied:
+                        last_auto_recal_date = now_dt.date().isoformat()
+                    if manual_recal_var:
+                        send_HC3(manual_recal_var, "0", 0)
+                elif (
+                    b is not None
+                    and c is not None
+                    and pump_on is False
+                    and _in_night_window(now_dt, recal_night_start, recal_night_end)
+                    and last_auto_recal_date != now_dt.date().isoformat()
+                    and _is_tin_stable(tin_history, recal_stable_min * 60.0, recal_stable_c)
+                ):
+                    applied = _perform_recalibration(
+                        etalonnage,
+                        b,
+                        c,
+                        reason="AUTO",
+                        max_delta_c=recal_max_delta_c,
+                        enforce_max=True,
+                        heure_actuelle=heure_actuelle,
+                    )
+                    if applied:
+                        last_auto_recal_date = now_dt.date().isoformat()
 
                 # Ecrit dans le fichier uniquement toutes les X secondes
                 now_ts = time.time()
