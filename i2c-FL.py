@@ -54,6 +54,21 @@ Variables d'environnement (via /etc/default/i2c-fl en systemd)
   qui, mise a 1, declenche un re-etalonnage manuel immediat de Tout (remise
   a 0 automatique apres traitement). Optionnel ; si absent, le re-etalonnage
   manuel est desactive.
+- I2C_FL_RECAL_NOTABLE_C, I2C_FL_RECAL_NOTABLE_STREAK : une correction AUTO
+  d'amplitude superieure a I2C_FL_RECAL_NOTABLE_C est consideree "notable" ;
+  si I2C_FL_RECAL_NOTABLE_STREAK nuits consecutives necessitent une
+  correction notable, ce n'est plus une derive normale mais probablement un
+  probleme materiel (sonde deplacee/hors de l'eau) -> alerte dediee
+  (optionnels ; defauts: 2.0 / 3).
+- HC3_RECAL_ISSUE_VAR : nom d'une variable globale HC3 mise a 1 quand cette
+  alerte de corrections repetees se declenche, 0 au retour a la normale
+  (optionnel ; si absent, alerte seulement dans les logs).
+- I2C_FL_PH_MIN, I2C_FL_PH_MAX : plage de pH consideree sure ; une lecture
+  valide mais hors plage pendant I2C_FL_FAIL_ALERT cycles consecutifs
+  declenche une alerte (optionnels ; defauts: 6.8 / 8.0).
+- HC3_PH_ALERT_VAR : nom d'une variable globale HC3 mise a 1 quand le pH
+  sort de la plage sure, 0 au retour a la normale (optionnel ; si absent,
+  alerte seulement dans les logs).
 
 Re-etalonnage de Tout (Tin reste toujours la reference, jamais modifie)
 ------------------------------------------------------------------------
@@ -534,15 +549,42 @@ def _load_calibration_state() -> Optional[dict]:
         return None
 
 
-def _save_calibration_state(tout_offset: float, reason: str, heure_actuelle: str) -> None:
+def _save_calibration_state(
+    tout_offset: float,
+    reason: str,
+    heure_actuelle: str,
+    notable: bool = False,
+    track_streak: bool = False,
+) -> int:
     # Ecriture atomique (fichier temporaire + remplacement) pour ne jamais
     # laisser un fichier d'etat a moitie ecrit en cas de coupure.
+    # `track_streak` (reserve au re-etalonnage AUTOMATIQUE) incremente/reinitialise
+    # un compteur de corrections "notables" consecutives, utilise pour detecter
+    # une derive anormale et repetee (probable panne materielle).
     state = _load_calibration_state() or {}
     history = state.get("history", [])
     history.append({"date": heure_actuelle, "reason": reason, "tout_offset": tout_offset})
     state["tout_offset"] = tout_offset
     state["last_recal_date"] = datetime.datetime.now().date().isoformat()
     state["history"] = history[-20:]
+    if track_streak:
+        streak = state.get("notable_streak", 0)
+        state["notable_streak"] = streak + 1 if notable else 0
+    tmp_path = _CALIBRATION_STATE_PATH + ".tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2)
+        os.replace(tmp_path, _CALIBRATION_STATE_PATH)
+    except OSError as exc:
+        logger.error("Impossible d'ecrire l'etat de calibration (%s): %s", _CALIBRATION_STATE_PATH, exc)
+    return state.get("notable_streak", 0)
+
+
+def _set_recal_issue_flag(active: bool) -> None:
+    # Persiste l'etat (actif/leve) de l'alerte "corrections repetees anormales"
+    # pour qu'il survive a un redemarrage du service.
+    state = _load_calibration_state() or {}
+    state["recal_issue_active"] = active
     tmp_path = _CALIBRATION_STATE_PATH + ".tmp"
     try:
         with open(tmp_path, "w", encoding="utf-8") as f:
@@ -591,12 +633,16 @@ def _perform_recalibration(
     max_delta_c: float,
     enforce_max: bool,
     heure_actuelle: str,
-) -> bool:
+    notable_c: float = 2.0,
+    pump_on: Optional[bool] = None,
+) -> Tuple[bool, Optional[int]]:
     # Recale Tout sur Tin (Tin reste la reference, jamais modifie ici).
     # enforce_max=True (mode auto) : refuse une correction demesuree (garde-fou
     # anti-masquage d'une sonde reellement en panne). enforce_max=False (mode
     # manuel) : applique toujours, l'utilisateur ayant explicitement demande
     # le re-etalonnage a un instant qu'il juge approprie.
+    # Retourne (applique, streak_notable) ; streak_notable n'est mis a jour que
+    # pour reason=="AUTO" (cf. _save_calibration_state).
     ancien = etalonnage[2]
     correction = tin_calibree - tout_calibree
     nouveau = ancien + correction
@@ -610,7 +656,15 @@ def _perform_recalibration(
             tin_calibree,
             tout_calibree,
         )
-        return False
+        return False, None
+
+    if reason == "MANUEL" and pump_on is not False:
+        logger.warning(
+            "Re-etalonnage MANUEL demande alors que la pompe n'est pas confirmee a l'arret "
+            "(pump_on=%r) : la correction peut etre faussee (Tin/Tout different normalement "
+            "quand l'eau circule). Verifiez que la pompe est bien coupee.",
+            pump_on,
+        )
 
     etalonnage[2] = nouveau
     logger.warning(
@@ -626,8 +680,11 @@ def _perform_recalibration(
         "%s REETALONNAGE_%s Tout: %.3f -> %.3f (Tin=%.2f Tout_avant=%.2f correction=%+.2f)"
         % (heure_actuelle, reason, ancien, nouveau, tin_calibree, tout_calibree, correction)
     )
-    _save_calibration_state(nouveau, reason, heure_actuelle)
-    return True
+    notable = abs(correction) > notable_c
+    streak = _save_calibration_state(
+        nouveau, reason, heure_actuelle, notable=notable, track_streak=(reason == "AUTO")
+    )
+    return True, streak
 
 
 def main():
@@ -738,8 +795,35 @@ def main():
     # scene Fibaro) pour declencher un re-etalonnage manuel immediat.
     manual_recal_var = os.getenv("HC3_MANUAL_RECAL_VAR")
 
+    # Amplitude de correction consideree "notable" (potentiel probleme materiel
+    # plutot qu'une derive normale) et nombre de nuits consecutives de
+    # corrections notables avant alerte dediee.
+    try:
+        recal_notable_c = float(os.getenv("I2C_FL_RECAL_NOTABLE_C", "2"))
+    except ValueError:
+        recal_notable_c = 2.0
+    try:
+        recal_notable_streak_threshold = int(float(os.getenv("I2C_FL_RECAL_NOTABLE_STREAK", "3")))
+    except ValueError:
+        recal_notable_streak_threshold = 3
+    if recal_notable_streak_threshold < 1:
+        recal_notable_streak_threshold = 1
+    recal_issue_var = os.getenv("HC3_RECAL_ISSUE_VAR")  # None => pas d'envoi HC3
+
+    # Plage de pH consideree sure ; hors de cette plage (mesure valide) pendant
+    # fail_alert cycles consecutifs -> alerte.
+    try:
+        ph_min = float(os.getenv("I2C_FL_PH_MIN", "6.8"))
+    except ValueError:
+        ph_min = 6.8
+    try:
+        ph_max = float(os.getenv("I2C_FL_PH_MAX", "8.0"))
+    except ValueError:
+        ph_max = 8.0
+    ph_alert_var = os.getenv("HC3_PH_ALERT_VAR")  # None => pas d'envoi HC3
+
     logger.info(
-        "Polling configure interval=%ss ezo_wait=%ss file_interval=%ss samples=%d fail_alert=%d delta_max=%.2fC pump_device=%s recal_night=%s-%s recal_stable=%.2fC/%.0fmin recal_max_delta=%.2fC manual_var=%s",
+        "Polling configure interval=%ss ezo_wait=%ss file_interval=%ss samples=%d fail_alert=%d delta_max=%.2fC pump_device=%s recal_night=%s-%s recal_stable=%.2fC/%.0fmin recal_max_delta=%.2fC manual_var=%s recal_notable=%.2fC/%d issue_var=%s ph_range=%.2f-%.2f ph_alert_var=%s",
         poll_interval_s,
         ezo_wait_s,
         file_interval_s,
@@ -753,6 +837,12 @@ def main():
         recal_stable_min,
         recal_max_delta_c,
         manual_recal_var or "aucune",
+        recal_notable_c,
+        recal_notable_streak_threshold,
+        recal_issue_var or "aucune",
+        ph_min,
+        ph_max,
+        ph_alert_var or "aucune",
     )
     if poll_interval_s < ezo_wait_s:
         print(
@@ -778,6 +868,11 @@ def main():
     tin_history = deque()
     # Empeche plusieurs re-etalonnages automatiques la meme nuit.
     last_auto_recal_date = calibration_state.get("last_recal_date") if calibration_state else None
+    # Alerte "corrections repetees anormales" (streak de re-etalonnages AUTO notables).
+    recal_issue_active = bool(calibration_state.get("recal_issue_active")) if calibration_state else False
+    # Suivi de l'alerte pH hors plage sure (mesure valide mais dangereuse).
+    ph_range_alert_streak = 0
+    ph_range_alert_active = False
 
     # Signale a systemd que le service est pret (Type=notify).
     _sd_notify("READY=1")
@@ -986,6 +1081,28 @@ def main():
                     else:
                         print("\t-----> Sonde trouvee non referencee '%s' !?!" % ID_Sonde)
 
+                # --- Alerte pH hors plage sure (mesure valide mais dangereuse) ---
+                if a is not None:
+                    if not (ph_min <= a <= ph_max):
+                        ph_range_alert_streak += 1
+                        if ph_range_alert_streak >= fail_alert and not ph_range_alert_active:
+                            ph_range_alert_active = True
+                            logger.error(
+                                "ALERTE pH hors plage sure: %.2f (plage attendue %.2f-%.2f)",
+                                a,
+                                ph_min,
+                                ph_max,
+                            )
+                            if ph_alert_var:
+                                send_HC3(ph_alert_var, "1", 0)
+                    else:
+                        if ph_range_alert_active:
+                            logger.info("pH revenu dans la plage normale: %.2f", a)
+                            if ph_alert_var:
+                                send_HC3(ph_alert_var, "0", 0)
+                        ph_range_alert_streak = 0
+                        ph_range_alert_active = False
+
                 # --- Alerte ecart Tin/Tout anormal (pompe en marche uniquement) ---
                 # A l'arret, l'eau ne circule plus : un grand ecart est normal (pas
                 # de brassage). L'anomalie n'a de sens que pompe en marche.
@@ -1037,7 +1154,7 @@ def main():
                 manual_requested = bool(manual_recal_var) and _read_hc3_bool(manual_recal_var)
 
                 if manual_requested and b is not None and c is not None:
-                    applied = _perform_recalibration(
+                    applied, _manual_streak = _perform_recalibration(
                         etalonnage,
                         b,
                         c,
@@ -1045,6 +1162,8 @@ def main():
                         max_delta_c=recal_max_delta_c,
                         enforce_max=False,
                         heure_actuelle=heure_actuelle,
+                        notable_c=recal_notable_c,
+                        pump_on=pump_on,
                     )
                     if applied:
                         last_auto_recal_date = now_dt.date().isoformat()
@@ -1058,7 +1177,7 @@ def main():
                     and last_auto_recal_date != now_dt.date().isoformat()
                     and _is_tin_stable(tin_history, recal_stable_min * 60.0, recal_stable_c)
                 ):
-                    applied = _perform_recalibration(
+                    applied, notable_streak = _perform_recalibration(
                         etalonnage,
                         b,
                         c,
@@ -1066,9 +1185,36 @@ def main():
                         max_delta_c=recal_max_delta_c,
                         enforce_max=True,
                         heure_actuelle=heure_actuelle,
+                        notable_c=recal_notable_c,
+                        pump_on=pump_on,
                     )
                     if applied:
                         last_auto_recal_date = now_dt.date().isoformat()
+                        if notable_streak is not None:
+                            if (
+                                notable_streak >= recal_notable_streak_threshold
+                                and not recal_issue_active
+                            ):
+                                recal_issue_active = True
+                                logger.error(
+                                    "ALERTE: %d re-etalonnages automatiques consecutifs ont "
+                                    "necessite une correction >%.2f C sur Tout : probable "
+                                    "probleme materiel (sonde deplacee/hors de l'eau) plutot "
+                                    "qu'une derive normale de calibrage.",
+                                    notable_streak,
+                                    recal_notable_c,
+                                )
+                                _set_recal_issue_flag(True)
+                                if recal_issue_var:
+                                    send_HC3(recal_issue_var, "1", 0)
+                            elif notable_streak == 0 and recal_issue_active:
+                                recal_issue_active = False
+                                logger.info(
+                                    "Corrections de calibrage Tout revenues a une amplitude normale."
+                                )
+                                _set_recal_issue_flag(False)
+                                if recal_issue_var:
+                                    send_HC3(recal_issue_var, "0", 0)
 
                 # Ecrit dans le fichier uniquement toutes les X secondes
                 now_ts = time.time()
