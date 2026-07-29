@@ -64,6 +64,32 @@ systemd.
   - `/root/OutputTinTout.txt` : mesures (rotation, taille bornée).
   - `/root/i2c-FL.log` : logs applicatifs (rotation).
   - Variables globales HC3 : `sensorPH`, `sensorTin`, `sensorTout`.
+- **Alerte écart Tin/Tout** : si la pompe (device HC3 `HC3_PUMP_DEVICE_ID`) est
+  en marche et que l'écart `|Tin − Tout|` dépasse `I2C_FL_DELTA_MAX_C` pendant
+  `I2C_FL_FAIL_ALERT` cycles consécutifs, une alerte est journalisée (et
+  optionnellement poussée vers `HC3_DELTA_ALERT_VAR`).
+- **Ré-étalonnage de Tout** (Tin sert de référence) :
+  - **Automatique** : une nuit sur deux fenêtres `I2C_FL_RECAL_NIGHT_START`–
+    `I2C_FL_RECAL_NIGHT_END`, pompe à l'arrêt, dès que Tin est stable
+    (`I2C_FL_RECAL_STABLE_C` sur `I2C_FL_RECAL_STABLE_MIN` minutes). La
+    correction est plafonnée à `I2C_FL_RECAL_MAX_DELTA_C` (au-delà, elle est
+    refusée et journalisée pour investigation manuelle).
+  - **Manuel** : en armant la variable HC3 `HC3_MANUAL_RECAL_VAR` (remise à 0
+    automatiquement après application). Si la pompe n'est pas confirmée à
+    l'arrêt, un avertissement est journalisé (la correction peut être faussée)
+    mais elle est tout de même appliquée.
+  - L'offset résultant est persisté dans `/root/i2c-FL-calibration.json`
+    (historique des 20 derniers ré-étalonnages inclus) et survit aux
+    redémarrages du service.
+  - **Alerte « corrections répétées »** : si `I2C_FL_RECAL_NOTABLE_STREAK`
+    nuits d'affilée nécessitent une correction automatique notable
+    (> `I2C_FL_RECAL_NOTABLE_C`), une alerte dédiée est journalisée (indice
+    d'un problème matériel — sonde déplacée/hors de l'eau — plutôt qu'une
+    dérive normale) et optionnellement poussée vers `HC3_RECAL_ISSUE_VAR`.
+- **Alerte pH hors plage sûre** : si le pH mesuré sort de
+  `I2C_FL_PH_MIN`–`I2C_FL_PH_MAX` pendant `I2C_FL_FAIL_ALERT` cycles
+  consécutifs, une alerte est journalisée (et optionnellement poussée vers
+  `HC3_PH_ALERT_VAR`).
 
 ## Variables d'environnement (`/etc/default/i2c-fl`)
 
@@ -76,11 +102,23 @@ systemd.
 | `I2C_FL_FILE_INTERVAL_S` | intervalle écriture fichier (s) | 600 |
 | `I2C_FL_EZO_WAIT_S` | attente conversion EZO (s) | ~1.5 |
 | `I2C_FL_SAMPLES` | échantillons par sonde et par cycle | 5 |
-| `I2C_FL_FAIL_ALERT` | cycles sans mesure valide avant alerte | 3 |
-| `HC3_ALERT_VAR` | variable HC3 mise à 1/0 en alerte | — (logs seuls) |
+| `I2C_FL_FAIL_ALERT` | cycles sans mesure valide (ou hors plage) avant alerte | 3 |
+| `HC3_ALERT_VAR` | variable HC3 mise à 1/0 en alerte mesure invalide | — (logs seuls) |
 | `I2C_FL_CAL_PH` | offset d'étalonnage pH | -3.551 |
 | `I2C_FL_CAL_TIN` | offset d'étalonnage Tin | -1.82 |
-| `I2C_FL_CAL_TOUT` | offset d'étalonnage Tout | 1.03 |
+| `I2C_FL_CAL_TOUT` | offset d'étalonnage Tout initial (écrasé ensuite par l'état persisté) | 0 |
+| `I2C_FL_DELTA_MAX_C` | écart Tin/Tout max toléré, pompe en marche (°C) | 5 |
+| `HC3_DELTA_ALERT_VAR` | variable HC3 mise à 1/0 si écart Tin/Tout anormal | — (logs seuls) |
+| `HC3_PUMP_DEVICE_ID` | ID du device HC3 reflétant l'état de la pompe | 273 |
+| `I2C_FL_RECAL_NIGHT_START` / `I2C_FL_RECAL_NIGHT_END` | fenêtre nocturne pour le ré-étalonnage auto de Tout | 01:00 / 05:00 |
+| `I2C_FL_RECAL_STABLE_C` / `I2C_FL_RECAL_STABLE_MIN` | stabilité de Tin requise avant ré-étalonnage (°C / minutes) | 0.2 / 15 |
+| `I2C_FL_RECAL_MAX_DELTA_C` | correction auto max acceptée (°C), au-delà refusée | 8 |
+| `HC3_MANUAL_RECAL_VAR` | variable HC3 à armer pour un ré-étalonnage manuel immédiat | — (désactivé) |
+| `I2C_FL_RECAL_NOTABLE_C` | amplitude de correction jugée « notable » (°C) | 2 |
+| `I2C_FL_RECAL_NOTABLE_STREAK` | nb de nuits consécutives de correction notable avant alerte | 3 |
+| `HC3_RECAL_ISSUE_VAR` | variable HC3 mise à 1/0 si corrections répétées anormales | — (logs seuls) |
+| `I2C_FL_PH_MIN` / `I2C_FL_PH_MAX` | plage de pH considérée sûre | 6.8 / 8.0 |
+| `HC3_PH_ALERT_VAR` | variable HC3 mise à 1/0 si pH hors plage sûre | — (logs seuls) |
 
 Le fichier doit être protégé : `sudo chmod 600 /etc/default/i2c-fl` (il contient
 le mot de passe). Un modèle est fourni dans
@@ -120,4 +158,22 @@ python3 tests/test_parsing.py       # ou : python3 -m pytest tests/
 Les tests couvrent le parsing des lectures EZO, l'agrégation (moyenne
 tronquée), la validation de plage, le chargement de l'étalonnage, l'ordre des
 sondes et l'envoi HC3 (mocké).
+
+## Journal des évolutions
+
+- **2026-07-29** :
+  - Alerte d'écart Tin/Tout anormal, active uniquement pompe en marche
+    (`I2C_FL_DELTA_MAX_C`, `HC3_DELTA_ALERT_VAR`, `HC3_PUMP_DEVICE_ID`).
+  - Ré-étalonnage automatique nocturne de Tout (Tin = référence), avec
+    déclenchement manuel via variable HC3 (`HC3_MANUAL_RECAL_VAR`), offset
+    persisté dans `/root/i2c-FL-calibration.json`.
+  - Garde-fou : avertissement si un ré-étalonnage manuel est déclenché sans
+    confirmation que la pompe est à l'arrêt.
+  - Détection de corrections de calibrage répétées anormalement importantes
+    (`I2C_FL_RECAL_NOTABLE_C` / `I2C_FL_RECAL_NOTABLE_STREAK` /
+    `HC3_RECAL_ISSUE_VAR`) — signale un probable problème matériel plutôt
+    qu'une dérive normale.
+  - Alerte pH hors plage sûre (`I2C_FL_PH_MIN`/`I2C_FL_PH_MAX` /
+    `HC3_PH_ALERT_VAR`).
+  - Mise en place du suivi de version git local du dépôt (`/root/whitebox-raspberry-ezo`).
 
