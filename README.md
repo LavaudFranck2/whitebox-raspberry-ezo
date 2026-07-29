@@ -1,42 +1,47 @@
-_this code has been forked from https://github.com/AtlasScientific/Raspberry-Pi-sample-code and is maintained here separately, optimised for Whitebox carrier boards_ 
+_ce code est un fork de https://github.com/AtlasScientific/Raspberry-Pi-sample-code, maintenu séparément ici et optimisé pour les cartes Whitebox_
 
-This is example code for Whitebox carrier boards for the Raspberry Pi platform to be used with Atlas Scientific EZO devices and third-party devices. This code is compatible with Whitebox T3 and Whitebox T5.
+Ceci est un exemple de code pour les cartes Whitebox destinées à la plateforme
+Raspberry Pi, à utiliser avec les modules Atlas Scientific EZO et des
+périphériques tiers. Ce code est compatible avec les Whitebox T3 et T5.
 
-Full hardware documentation, quickstart guide 
-- for the Whitebox Tentacle T3 for Raspberry Pi: here https://www.whiteboxes.ch/docs/tentacle/t3
-- for the Whitebox Tentacle T5 for Raspberry Pi: here https://www.whiteboxes.ch/docs/tentacle/t5
+Documentation matérielle complète et guide de démarrage rapide
+- pour le Whitebox Tentacle T3 pour Raspberry Pi : ici https://www.whiteboxes.ch/docs/tentacle/t3
+- pour le Whitebox Tentacle T5 pour Raspberry Pi : ici https://www.whiteboxes.ch/docs/tentacle/t5
 
-# Preparing the Raspberry Pi #
-### Install the latest Raspberry Pi OS
-Follow the instructions on this page to get Raspberry Pi OS running
+# Préparation du Raspberry Pi #
+### Installer la dernière version de Raspberry Pi OS
+Suivez les instructions de cette page pour installer Raspberry Pi OS :
 https://www.raspberrypi.org/downloads/raspberry-pi-os/
 
-# Download sample code.
-    
+# Téléchargement du code d'exemple.
+
     cd ~
     git clone https://github.com/whitebox-labs/whitebox-raspberry-ezo.git
 
 
-# I2C MODE #
+# MODE I2C #
 
-### Enable I2C bus on the Raspberry Pi ###
+### Activer le bus I2C sur le Raspberry Pi ###
 
-Enable I2C bus on the Raspberry Pi by following this:
+Activez le bus I2C sur le Raspberry Pi en suivant ce guide :
 
 https://learn.adafruit.com/adafruits-raspberry-pi-lesson-4-gpio-setup/configuring-i2c
 
-You can confirm that the setup worked and sensors are present with the `sudo i2cdetect -y 1` command.
+Vous pouvez vérifier que la configuration a fonctionné et que les capteurs
+sont détectés avec la commande `sudo i2cdetect -y 1`.
 
-### Test Sensor ###
-    
-Run the sample code below:
-    
+### Tester une sonde ###
+
+Exécutez l'exemple de code ci-dessous :
+
     cd ~/Raspberry-Pi-sample-code
     sudo python i2c.py
 
-When the code starts up a list of commands will be shown.
+Au démarrage, une liste de commandes disponibles s'affiche.
 
-For more details on the commands & responses, please refer to the Datasheets of the Atlas Scientific Sensors.
+Pour plus de détails sur les commandes et les réponses, reportez-vous aux
+fiches techniques (Datasheets) des capteurs Atlas Scientific.
+
 
 ---
 
