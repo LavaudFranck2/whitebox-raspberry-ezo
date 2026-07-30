@@ -29,8 +29,17 @@ Variables d'environnement (via /etc/default/i2c-fl en systemd)
   (optionnel ; defaut: 3)
 - HC3_ALERT_VAR : nom d'une variable globale HC3 mise a 1 en alerte, 0 au retour
   a la normale (optionnel ; si absent, alerte seulement dans les logs)
-- I2C_FL_CAL_PH, I2C_FL_CAL_TIN, I2C_FL_CAL_TOUT : offsets d'étalonnage
-  (optionnels ; défauts: -3.551 / -1.82 / 1.03)
+- I2C_FL_CAL_PH, I2C_FL_CAL_TIN, I2C_FL_CAL_TOUT : offsets d'étalonnage par
+  defaut au tout premier demarrage (optionnels ; défauts: -3.551 / -1.82 / 1.03).
+  Etalonnage global unique par sonde : une fois HC3_CAL_PH_VAR/TIN_VAR/TOUT_VAR
+  (voir plus bas) configurees, la HC3 devient la source de verite (visible et
+  modifiable depuis Fibaro) ; ces I2C_FL_CAL_* ne servent plus alors qu'au tout
+  premier demarrage (avant creation des variables HC3).
+- HC3_CAL_PH_VAR, HC3_CAL_TIN_VAR, HC3_CAL_TOUT_VAR : noms de variables
+  globales HC3 contenant l'etalonnage courant (un seul jeu de 3 valeurs,
+  source de verite unique) ; relues periodiquement (I2C_FL_HC3_CONFIG_REFRESH_S)
+  pour permettre une modification depuis Fibaro sans redemarrer le service
+  (optionnels ; si absents, seuls I2C_FL_CAL_* et le cache local sont utilises).
 - I2C_FL_DELTA_MAX_C : ecart maximal normal |Tout - Tin| en degres C,
   pompe en marche, avant alerte (optionnel ; defaut: 5.0)
 - HC3_DELTA_ALERT_VAR : nom d'une variable globale HC3 mise a 1 quand
@@ -54,6 +63,16 @@ Variables d'environnement (via /etc/default/i2c-fl en systemd)
   qui, mise a 1, declenche un re-etalonnage manuel immediat de Tout (remise
   a 0 automatique apres traitement). Optionnel ; si absent, le re-etalonnage
   manuel est desactive.
+- HC3_RECAL_AUTO_ENABLE_VAR : nom d'une variable globale HC3 (booleenne,
+  '1'/'0') permettant de desactiver a chaud le re-etalonnage AUTOMATIQUE
+  nocturne de Tout (le re-etalonnage MANUEL via HC3_MANUAL_RECAL_VAR reste
+  toujours disponible). Optionnelle ; absente ou a 1 => auto actif.
+- HC3_RECAL_TYPE_VAR : nom d'une variable globale HC3 mise a jour avec le type
+  ('AUTO' ou 'MANUEL') du dernier re-etalonnage de Tout applique (optionnel).
+- HC3_RECAL_NIGHT_START_VAR, HC3_RECAL_NIGHT_END_VAR : noms de variables
+  globales HC3 sur lesquelles sont publiees (au demarrage) les valeurs de
+  I2C_FL_RECAL_NIGHT_START / I2C_FL_RECAL_NIGHT_END, pour affichage/suivi
+  cote Fibaro (optionnels).
 - I2C_FL_RECAL_NOTABLE_C, I2C_FL_RECAL_NOTABLE_STREAK : une correction AUTO
   d'amplitude superieure a I2C_FL_RECAL_NOTABLE_C est consideree "notable" ;
   si I2C_FL_RECAL_NOTABLE_STREAK nuits consecutives necessitent une
@@ -69,6 +88,15 @@ Variables d'environnement (via /etc/default/i2c-fl en systemd)
 - HC3_PH_ALERT_VAR : nom d'une variable globale HC3 mise a 1 quand le pH
   sort de la plage sure, 0 au retour a la normale (optionnel ; si absent,
   alerte seulement dans les logs).
+- HC3_ALERT_ENABLE_CAPTOR_VAR, HC3_ALERT_ENABLE_DELTA_VAR, HC3_ALERT_ENABLE_PH_VAR,
+  HC3_ALERT_ENABLE_RECAL_VAR : noms de variables globales HC3 (booleennes,
+  '1'/'0') permettant d'activer/desactiver a chaud (depuis Fibaro) chacune des
+  4 alertes (panne capteur, ecart Tin/Tout, pH hors plage, derive de
+  re-etalonnage repetee). Optionnels ; absente ou a 1 => alerte active
+  (comportement historique). Relues toutes les I2C_FL_HC3_CONFIG_REFRESH_S.
+- I2C_FL_HC3_CONFIG_REFRESH_S : periode (secondes) a laquelle les variables
+  HC3 de calibration et d'activation d'alertes ci-dessus sont relues
+  (optionnel ; defaut: 60).
 - I2C_FL_SEND_DELTA_PH, I2C_FL_SEND_DELTA_TIN, I2C_FL_SEND_DELTA_TOUT : seuils
   de sensibilite (dead-band) ; une mesure n'est envoyee a la HC3 que si elle
   varie d'au moins ce delta depuis le dernier envoi effectivement transmis
@@ -460,6 +488,56 @@ def _read_hc3_bool(name: str) -> bool:
     return str(value).strip().lower() in ("1", "true", "on")
 
 
+def _read_hc3_float(name: str) -> Optional[float]:
+    # Lit une variable globale HC3 numerique (offset de calibration). None si
+    # absente/injoignable/non numerique.
+    value = get_global_variable(name)
+    if value is None:
+        return None
+    return _extract_float(str(value))
+
+
+def _hc3_alert_enabled(enable_var: Optional[str]) -> bool:
+    # Une alerte est active par defaut (comportement historique) : elle n'est
+    # desactivee que si sa variable HC3 dediee vaut explicitement 0/false/off.
+    if not enable_var:
+        return True
+    value = get_global_variable(enable_var)
+    if value is None:
+        return True
+    return str(value).strip().lower() not in ("0", "false", "off", "non")
+
+
+def set_hc3_variable(variable_id: str, value: str) -> bool:
+    # Ecrit une valeur texte brute dans une variable globale HC3 (sans offset
+    # ni conversion numerique, contrairement a send_HC3). Utilise pour publier
+    # des informations non numeriques (type de re-etalonnage, horaires...).
+    username = os.getenv("HC3_USERNAME")
+    password = os.getenv("HC3_PASSWORD")
+    adresse_ip = os.getenv("HC3_HOST")
+    if not (username and password and adresse_ip and variable_id):
+        return False
+
+    url = f"http://{adresse_ip}/api/globalVariables/{variable_id}"
+    try:
+        response = _HC3_SESSION.put(
+            url, auth=(username, password), json={"value": str(value)}, timeout=(3.0, 5.0)
+        )
+    except requests.RequestException as exc:
+        logger.warning("Erreur reseau HC3 (ecriture %s): %s", variable_id, exc)
+        return False
+
+    if response.status_code == 200:
+        return True
+    logger.warning(
+        "Ecriture variable HC3 %s: status=%s body=%s",
+        variable_id,
+        response.status_code,
+        (response.text or "")[:500],
+    )
+    return False
+
+
 def print_devices(device_list, device):
     for i in device_list:
         if(i == device):
@@ -565,6 +643,23 @@ def _load_calibration_state() -> Optional[dict]:
     except (OSError, ValueError) as exc:
         logger.warning("Etat de calibration illisible (%s): %s", _CALIBRATION_STATE_PATH, exc)
         return None
+
+
+def _save_calibration_values(etalonnage: list) -> None:
+    # Persiste les 3 offsets courants [PH, Tin, Tout] (hors historique de
+    # re-etalonnage) : cache local utilise si la HC3 est injoignable au
+    # demarrage (source de verite = HC3 quand disponible).
+    state = _load_calibration_state() or {}
+    state["ph_offset"] = etalonnage[0]
+    state["tin_offset"] = etalonnage[1]
+    state["tout_offset"] = etalonnage[2]
+    tmp_path = _CALIBRATION_STATE_PATH + ".tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2)
+        os.replace(tmp_path, _CALIBRATION_STATE_PATH)
+    except OSError as exc:
+        logger.error("Impossible d'ecrire l'etat de calibration (%s): %s", _CALIBRATION_STATE_PATH, exc)
 
 
 def _save_calibration_state(
@@ -726,14 +821,43 @@ def main():
     etalonnage = _load_etalonnage()
 
     # Etat de re-etalonnage persiste (survit aux redemarrages) : si un
-    # re-etalonnage (auto ou manuel) a deja eu lieu, l'offset Tout qui en
-    # resulte prend le pas sur I2C_FL_CAL_TOUT.
+    # re-etalonnage (auto ou manuel) a deja eu lieu, l'offset qui en resulte
+    # prend le pas sur I2C_FL_CAL_PH/TIN/TOUT (cache local hors-ligne).
     calibration_state = _load_calibration_state()
-    if calibration_state and calibration_state.get("tout_offset") is not None:
-        etalonnage[2] = float(calibration_state["tout_offset"])
+    if calibration_state:
+        for idx, key in enumerate(("ph_offset", "tin_offset", "tout_offset")):
+            if calibration_state.get(key) is not None:
+                etalonnage[idx] = float(calibration_state[key])
         logger.info(
-            "Etalonnage Tout restaure depuis l'etat persiste (%s): %.3f",
+            "Etalonnage restaure depuis l'etat persiste (%s): PH=%.3f Tin=%.3f Tout=%.3f",
             _CALIBRATION_STATE_PATH,
+            etalonnage[0],
+            etalonnage[1],
+            etalonnage[2],
+        )
+
+    # Etalonnage global unique par sonde, source de verite = HC3 (variables
+    # globales optionnelles ci-dessous) : si presente et numerique, la valeur
+    # HC3 l'emporte sur env/cache local ; sinon la valeur locale y est publiee.
+    cal_var_names = {
+        0: os.getenv("HC3_CAL_PH_VAR"),
+        1: os.getenv("HC3_CAL_TIN_VAR"),
+        2: os.getenv("HC3_CAL_TOUT_VAR"),
+    }
+    for idx, name in cal_var_names.items():
+        if not name:
+            continue
+        hc3_val = _read_hc3_float(name)
+        if hc3_val is not None:
+            etalonnage[idx] = hc3_val
+        else:
+            set_hc3_variable(name, "%.4f" % etalonnage[idx])
+    if any(cal_var_names.values()):
+        _save_calibration_values(etalonnage)
+        logger.info(
+            "Etalonnage global (HC3) PH=%.3f Tin=%.3f Tout=%.3f",
+            etalonnage[0],
+            etalonnage[1],
             etalonnage[2],
         )
 
@@ -812,6 +936,13 @@ def main():
     # Variable globale HC3 optionnelle : mise a 1 par l'utilisateur (bouton/
     # scene Fibaro) pour declencher un re-etalonnage manuel immediat.
     manual_recal_var = os.getenv("HC3_MANUAL_RECAL_VAR")
+    # Variable globale HC3 optionnelle : type (AUTO/MANUEL) du dernier
+    # re-etalonnage de Tout applique.
+    recal_type_var = os.getenv("HC3_RECAL_TYPE_VAR")
+    # Variables globales HC3 optionnelles : publication (au demarrage) de la
+    # fenetre horaire de re-etalonnage automatique nocturne configuree.
+    recal_night_start_var = os.getenv("HC3_RECAL_NIGHT_START_VAR")
+    recal_night_end_var = os.getenv("HC3_RECAL_NIGHT_END_VAR")
 
     # Amplitude de correction consideree "notable" (potentiel probleme materiel
     # plutot qu'une derive normale) et nombre de nuits consecutives de
@@ -839,6 +970,21 @@ def main():
     except ValueError:
         ph_max = 8.0
     ph_alert_var = os.getenv("HC3_PH_ALERT_VAR")  # None => pas d'envoi HC3
+
+    # Variables HC3 optionnelles d'activation/desactivation a chaud de chaque
+    # alerte (voir _hc3_alert_enabled : absente ou a 1 => alerte active).
+    alert_enable_captor_var = os.getenv("HC3_ALERT_ENABLE_CAPTOR_VAR")
+    alert_enable_delta_var = os.getenv("HC3_ALERT_ENABLE_DELTA_VAR")
+    alert_enable_ph_var = os.getenv("HC3_ALERT_ENABLE_PH_VAR")
+    alert_enable_recal_var = os.getenv("HC3_ALERT_ENABLE_RECAL_VAR")
+    # Variable HC3 optionnelle : desactive le re-etalonnage AUTOMATIQUE nocturne
+    # de Tout (le re-etalonnage MANUEL via HC3_MANUAL_RECAL_VAR reste toujours
+    # possible). Absente ou a 1 => auto active (comportement historique).
+    recal_auto_enable_var = os.getenv("HC3_RECAL_AUTO_ENABLE_VAR")
+    try:
+        hc3_config_refresh_s = float(os.getenv("I2C_FL_HC3_CONFIG_REFRESH_S", "60"))
+    except ValueError:
+        hc3_config_refresh_s = 60.0
 
     # Seuils de sensibilite (dead-band) : n'envoie une mesure a la HC3 que si
     # elle a varie d'au moins ce delta depuis le dernier envoi effectivement
@@ -917,6 +1063,20 @@ def main():
     # 2=Tin, 3=Tout), pour le seuil de sensibilite (dead-band) a l'envoi.
     last_sent_value = {1: None, 2: None, 3: None}
     ph_range_alert_active = False
+    # Etat (active/desactive) courant de chaque alerte, rafraichi depuis HC3
+    # toutes les hc3_config_refresh_s secondes (cf. boucle principale).
+    alert_enabled = {"captor": True, "delta": True, "ph": True, "recal": True}
+    # Active par defaut : le re-etalonnage AUTOMATIQUE nocturne peut etre
+    # desactive a chaud depuis HC3 (le MANUEL reste toujours disponible).
+    recal_auto_enabled = True
+    last_hc3_config_refresh_ts = 0.0
+
+    # Publie (une fois, au demarrage) la fenetre horaire de re-etalonnage
+    # automatique configuree, pour affichage/suivi cote Fibaro.
+    if recal_night_start_var:
+        set_hc3_variable(recal_night_start_var, recal_night_start)
+    if recal_night_end_var:
+        set_hc3_variable(recal_night_end_var, recal_night_end)
 
     # Signale a systemd que le service est pret (Type=notify).
     _sd_notify("READY=1")
@@ -933,6 +1093,39 @@ def main():
                 last_hc3 = []
 
                 heure_actuelle = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+                # Rafraichit periodiquement (par defaut 60s) l'etalonnage et
+                # l'activation des alertes depuis la HC3 : permet un ajustement
+                # depuis Fibaro sans redemarrer le service.
+                if (cycle_start - last_hc3_config_refresh_ts) >= hc3_config_refresh_s:
+                    last_hc3_config_refresh_ts = cycle_start
+                    cal_changed = False
+                    for idx, name in cal_var_names.items():
+                        if not name:
+                            continue
+                        hc3_val = _read_hc3_float(name)
+                        if hc3_val is not None and hc3_val != etalonnage[idx]:
+                            logger.info(
+                                "Etalonnage %s mis a jour depuis HC3 (%s): %.4f -> %.4f",
+                                ("PH", "Tin", "Tout")[idx],
+                                name,
+                                etalonnage[idx],
+                                hc3_val,
+                            )
+                            etalonnage[idx] = hc3_val
+                            cal_changed = True
+                    if cal_changed:
+                        _save_calibration_values(etalonnage)
+                    alert_enabled["captor"] = _hc3_alert_enabled(alert_enable_captor_var)
+                    alert_enabled["delta"] = _hc3_alert_enabled(alert_enable_delta_var)
+                    alert_enabled["ph"] = _hc3_alert_enabled(alert_enable_ph_var)
+                    alert_enabled["recal"] = _hc3_alert_enabled(alert_enable_recal_var)
+                    recal_auto_enabled = _hc3_alert_enabled(recal_auto_enable_var)
+                    if not alert_enabled["recal"] and recal_issue_active:
+                        recal_issue_active = False
+                        _set_recal_issue_flag(False)
+                        if recal_issue_var:
+                            send_HC3(recal_issue_var, "0", 0)
 
                 # Lectures indexees par compteur : 1=PH, 2=Tin, 3=Tout
                 # compteur -> (ID_Sonde, ChaineLue, ok, raw, value)
@@ -1046,29 +1239,37 @@ def main():
                     3: len(temp_samples.get(3, [])),
                 }
                 probe_names = {1: "pH", 2: "Tin", 3: "Tout"}
-                for compteur, nb_valid in valid_counts.items():
-                    if nb_valid == 0:
-                        fail_streak[compteur] += 1
-                        if fail_streak[compteur] >= fail_alert and not alert_active[compteur]:
-                            alert_active[compteur] = True
-                            logger.error(
-                                "ALERTE sonde %s: aucune mesure valide depuis %d cycles",
-                                probe_names[compteur],
-                                fail_streak[compteur],
-                            )
-                            if alert_var:
-                                send_HC3(alert_var, "1", 0)
-                    else:
+                if alert_enabled["captor"]:
+                    for compteur, nb_valid in valid_counts.items():
+                        if nb_valid == 0:
+                            fail_streak[compteur] += 1
+                            if fail_streak[compteur] >= fail_alert and not alert_active[compteur]:
+                                alert_active[compteur] = True
+                                logger.error(
+                                    "ALERTE sonde %s: aucune mesure valide depuis %d cycles",
+                                    probe_names[compteur],
+                                    fail_streak[compteur],
+                                )
+                                if alert_var:
+                                    send_HC3(alert_var, "1", 0)
+                        else:
+                            if alert_active[compteur]:
+                                logger.info(
+                                    "Sonde %s de nouveau operationnelle apres %d cycles",
+                                    probe_names[compteur],
+                                    fail_streak[compteur],
+                                )
+                                if alert_var:
+                                    send_HC3(alert_var, "0", 0)
+                            fail_streak[compteur] = 0
+                            alert_active[compteur] = False
+                else:
+                    for compteur in valid_counts:
                         if alert_active[compteur]:
-                            logger.info(
-                                "Sonde %s de nouveau operationnelle apres %d cycles",
-                                probe_names[compteur],
-                                fail_streak[compteur],
-                            )
+                            alert_active[compteur] = False
                             if alert_var:
                                 send_HC3(alert_var, "0", 0)
                         fail_streak[compteur] = 0
-                        alert_active[compteur] = False
 
 
                 # --- Etape 3 : envoi vers la HC3 dans l'ordre PH -> Tin -> Tout ---
@@ -1132,7 +1333,7 @@ def main():
 
 
                 # --- Alerte pH hors plage sure (mesure valide mais dangereuse) ---
-                if a is not None:
+                if alert_enabled["ph"] and a is not None:
                     if not (ph_min <= a <= ph_max):
                         ph_range_alert_streak += 1
                         if ph_range_alert_streak >= fail_alert and not ph_range_alert_active:
@@ -1152,12 +1353,24 @@ def main():
                                 send_HC3(ph_alert_var, "0", 0)
                         ph_range_alert_streak = 0
                         ph_range_alert_active = False
+                elif not alert_enabled["ph"]:
+                    if ph_range_alert_active:
+                        ph_range_alert_active = False
+                        if ph_alert_var:
+                            send_HC3(ph_alert_var, "0", 0)
+                    ph_range_alert_streak = 0
 
                 # --- Alerte ecart Tin/Tout anormal (pompe en marche uniquement) ---
                 # A l'arret, l'eau ne circule plus : un grand ecart est normal (pas
                 # de brassage). L'anomalie n'a de sens que pompe en marche.
                 pump_on = get_pump_state(pump_device_id)
-                if pump_on and b is not None and c is not None:
+                if not alert_enabled["delta"]:
+                    if delta_alert_active:
+                        delta_alert_active = False
+                        if delta_alert_var:
+                            send_HC3(delta_alert_var, "0", 0)
+                    delta_alert_streak = 0
+                elif pump_on and b is not None and c is not None:
                     delta_tin_tout = c - b
                     if abs(delta_tin_tout) > delta_max_c:
                         delta_alert_streak += 1
@@ -1219,8 +1432,14 @@ def main():
                         last_auto_recal_date = now_dt.date().isoformat()
                     if manual_recal_var:
                         send_HC3(manual_recal_var, "0", 0)
+                    if applied:
+                        if recal_type_var:
+                            set_hc3_variable(recal_type_var, "MANUEL")
+                        if cal_var_names.get(2):
+                            set_hc3_variable(cal_var_names[2], "%.4f" % etalonnage[2])
                 elif (
-                    b is not None
+                    recal_auto_enabled
+                    and b is not None
                     and c is not None
                     and pump_on is False
                     and _in_night_window(now_dt, recal_night_start, recal_night_end)
@@ -1240,7 +1459,11 @@ def main():
                     )
                     if applied:
                         last_auto_recal_date = now_dt.date().isoformat()
-                        if notable_streak is not None:
+                        if recal_type_var:
+                            set_hc3_variable(recal_type_var, "AUTO")
+                        if cal_var_names.get(2):
+                            set_hc3_variable(cal_var_names[2], "%.4f" % etalonnage[2])
+                        if notable_streak is not None and alert_enabled["recal"]:
                             if (
                                 notable_streak >= recal_notable_streak_threshold
                                 and not recal_issue_active

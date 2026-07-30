@@ -185,6 +185,24 @@ sondes et l'envoi HC3 (mocké).
     en prod, réduction d'environ 114 à 3 envois HC3 sur 10 minutes en régime
     stable. N'affecte que l'envoi HC3 (alertes, ré-étalonnage, fichier de
     mesures continuent d'utiliser la mesure locale de chaque cycle).
+  - Fenêtre de ré-étalonnage automatique nocturne changée de `01:00-05:00` à
+    `23:30-00:00` (`I2C_FL_RECAL_NIGHT_START`/`I2C_FL_RECAL_NIGHT_END`).
+  - Étalonnage global unique par sonde (PH/Tin/Tout) : la HC3 devient la
+    source de vérité (`HC3_CAL_PH_VAR`/`HC3_CAL_TIN_VAR`/`HC3_CAL_TOUT_VAR`),
+    visible et modifiable depuis Fibaro, relue toutes les
+    `I2C_FL_HC3_CONFIG_REFRESH_S` secondes (défaut 60s) sans redémarrage du
+    service ; repli sur le cache local (`i2c-FL-calibration.json`) puis sur
+    `I2C_FL_CAL_PH`/`TIN`/`TOUT` si la HC3 est injoignable.
+  - Publication de suivi côté HC3 : `HC3_RECAL_TYPE_VAR` (type AUTO/MANUEL du
+    dernier ré-étalonnage appliqué), `HC3_RECAL_NIGHT_START_VAR`/
+    `HC3_RECAL_NIGHT_END_VAR` (fenêtre horaire configurée).
+  - Activation/désactivation à chaud depuis Fibaro de chaque alerte
+    (`HC3_ALERT_ENABLE_CAPTOR_VAR`/`DELTA_VAR`/`PH_VAR`/`RECAL_VAR`) et du
+    ré-étalonnage AUTOMATIQUE nocturne (`HC3_RECAL_AUTO_ENABLE_VAR` ; le
+    ré-étalonnage MANUEL reste toujours disponible).
+  - Quick App Fibaro "i2c-fl Dashboard" (`deploy/fibaro/i2c-fl-dashboard.lua`) :
+    tableau de bord visuel (mesures en lecture seule, étalonnage avec boutons
+    +/-, ré-étalonnage manuel/auto, 4 alertes avec bouton ON/OFF).
 
 - **2026-07-29** :
   - Alerte d'écart Tin/Tout anormal, active uniquement pompe en marche
