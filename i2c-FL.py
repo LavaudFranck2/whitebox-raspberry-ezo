@@ -42,6 +42,9 @@ Variables d'environnement (via /etc/default/i2c-fl en systemd)
   (optionnels ; si absents, seuls I2C_FL_CAL_* et le cache local sont utilises).
 - I2C_FL_DELTA_MAX_C : ecart maximal normal |Tout - Tin| en degres C,
   pompe en marche, avant alerte (optionnel ; defaut: 5.0)
+- HC3_DELTA_MAX_VAR : nom d'une variable globale HC3 numerique, source de
+  verite de I2C_FL_DELTA_MAX_C si presente (meme principe que
+  HC3_RECAL_STABLE_VAR). Optionnel.
 - HC3_DELTA_ALERT_VAR : nom d'une variable globale HC3 mise a 1 quand
   l'ecart Tin/Tout depasse I2C_FL_DELTA_MAX_C pendant I2C_FL_FAIL_ALERT
   cycles consecutifs (pompe en marche), 0 au retour a la normale
@@ -55,10 +58,16 @@ Variables d'environnement (via /etc/default/i2c-fl en systemd)
 - I2C_FL_RECAL_STABLE_C, I2C_FL_RECAL_STABLE_MIN : variation maximale de Tin
   toleree (degres C) sur la duree (minutes) requise avant de considerer Tin
   stable (optionnels ; defauts: 0.2 / 15).
+- HC3_RECAL_STABLE_VAR : nom d'une variable globale HC3 numerique qui, si
+  presente, devient la source de verite du seuil I2C_FL_RECAL_STABLE_C
+  (modifiable depuis Fibaro, relue toutes les I2C_FL_HC3_CONFIG_REFRESH_S ;
+  sinon la valeur locale y est publiee). Optionnel.
 - I2C_FL_RECAL_MAX_DELTA_C : garde-fou, correction maximale (degres C) qu'un
   re-etalonnage AUTOMATIQUE peut appliquer a Tout ; au-dela, refuse et logue
   une erreur au lieu de masquer une sonde potentiellement en panne
   (optionnel ; defaut: 8.0). Ne s'applique pas au re-etalonnage manuel.
+- HC3_RECAL_MAX_DELTA_VAR : nom d'une variable globale HC3 numerique, source
+  de verite de I2C_FL_RECAL_MAX_DELTA_C si presente. Optionnel.
 - HC3_MANUAL_RECAL_VAR : nom d'une variable globale HC3 (bouton/scene Fibaro)
   qui, mise a 1, declenche un re-etalonnage manuel immediat de Tout (remise
   a 0 automatique apres traitement). Optionnel ; si absent, le re-etalonnage
@@ -85,6 +94,8 @@ Variables d'environnement (via /etc/default/i2c-fl en systemd)
 - I2C_FL_PH_MIN, I2C_FL_PH_MAX : plage de pH consideree sure ; une lecture
   valide mais hors plage pendant I2C_FL_FAIL_ALERT cycles consecutifs
   declenche une alerte (optionnels ; defauts: 6.8 / 8.0).
+- HC3_PH_MIN_VAR, HC3_PH_MAX_VAR : noms de variables globales HC3 numeriques,
+  source de verite de I2C_FL_PH_MIN / I2C_FL_PH_MAX si presentes. Optionnels.
 - HC3_PH_ALERT_VAR : nom d'une variable globale HC3 mise a 1 quand le pH
   sort de la plage sure, 0 au retour a la normale (optionnel ; si absent,
   alerte seulement dans les logs).
@@ -342,7 +353,9 @@ def send_HC3(variable_id, nouvelle_valeur, offset):
         return HC3Result("ECHEC", None)
 
     nouvelle_valeur2 = float(valeur) + offset
-    donnees = {"value": str(nouvelle_valeur2)}
+    # Arrondi a 2 decimales : c'est la valeur affichee telle quelle cote HC3
+    # (dashboard Fibaro), pas de bruit flottant (ex: 7.579999999999999).
+    donnees = {"value": "%.2f" % nouvelle_valeur2}
 
     # Vérifie la configuration HC3 (évite spam: log une fois par variable manquante)
     missing = []
@@ -495,6 +508,31 @@ def _read_hc3_float(name: str) -> Optional[float]:
     if value is None:
         return None
     return _extract_float(str(value))
+
+
+def _init_hc3_float_param(local_default: float, hc3_var_name: Optional[str]) -> float:
+    # Meme principe que cal_var_names pour un parametre numerique isole
+    # (seuil, plage...) : la HC3 devient source de verite si la variable est
+    # deja presente, sinon la valeur locale (env/defaut) y est publiee.
+    if not hc3_var_name:
+        return local_default
+    hc3_val = _read_hc3_float(hc3_var_name)
+    if hc3_val is not None:
+        return hc3_val
+    set_hc3_variable(hc3_var_name, "%.3f" % local_default)
+    return local_default
+
+
+def _refresh_hc3_float_param(hc3_var_name: Optional[str], current: float, label: str) -> float:
+    # Relit periodiquement un parametre HC3 isole (voir _init_hc3_float_param) :
+    # permet un ajustement depuis Fibaro sans redemarrer le service.
+    if not hc3_var_name:
+        return current
+    hc3_val = _read_hc3_float(hc3_var_name)
+    if hc3_val is not None and hc3_val != current:
+        logger.info("%s mis a jour depuis HC3 (%s): %.3f -> %.3f", label, hc3_var_name, current, hc3_val)
+        return hc3_val
+    return current
 
 
 def _hc3_alert_enabled(enable_var: Optional[str]) -> bool:
@@ -800,6 +838,113 @@ def _perform_recalibration(
     return True, streak
 
 
+def _check_captor_alert(valid_counts, alert_enabled, fail_streak, alert_active, fail_alert, alert_var, probe_names):
+    # Compte les cycles consecutifs sans mesure valide par sonde et declenche
+    # une alerte au-dela de fail_alert cycles. fail_streak/alert_active sont
+    # des dicts mutes en place (etat persistant entre cycles, tenu par main()).
+    if alert_enabled:
+        for compteur, nb_valid in valid_counts.items():
+            if nb_valid == 0:
+                fail_streak[compteur] += 1
+                if fail_streak[compteur] >= fail_alert and not alert_active[compteur]:
+                    alert_active[compteur] = True
+                    logger.error(
+                        "ALERTE sonde %s: aucune mesure valide depuis %d cycles",
+                        probe_names[compteur],
+                        fail_streak[compteur],
+                    )
+                    if alert_var:
+                        send_HC3(alert_var, "1", 0)
+            else:
+                if alert_active[compteur]:
+                    logger.info(
+                        "Sonde %s de nouveau operationnelle apres %d cycles",
+                        probe_names[compteur],
+                        fail_streak[compteur],
+                    )
+                    if alert_var:
+                        send_HC3(alert_var, "0", 0)
+                fail_streak[compteur] = 0
+                alert_active[compteur] = False
+    else:
+        for compteur in valid_counts:
+            if alert_active[compteur]:
+                alert_active[compteur] = False
+                if alert_var:
+                    send_HC3(alert_var, "0", 0)
+            fail_streak[compteur] = 0
+
+
+def _check_ph_range_alert(a, alert_enabled, state, fail_alert, ph_min, ph_max, ph_alert_var):
+    # ALERTE pH hors plage sure (mesure valide mais dangereuse). `state` est un
+    # dict {"streak", "active"} mute en place (etat persistant entre cycles).
+    if alert_enabled and a is not None:
+        if not (ph_min <= a <= ph_max):
+            state["streak"] += 1
+            if state["streak"] >= fail_alert and not state["active"]:
+                state["active"] = True
+                logger.error(
+                    "ALERTE pH hors plage sure: %.2f (plage attendue %.2f-%.2f)", a, ph_min, ph_max
+                )
+                if ph_alert_var:
+                    send_HC3(ph_alert_var, "1", 0)
+        else:
+            if state["active"]:
+                logger.info("pH revenu dans la plage normale: %.2f", a)
+                if ph_alert_var:
+                    send_HC3(ph_alert_var, "0", 0)
+            state["streak"] = 0
+            state["active"] = False
+    elif not alert_enabled:
+        if state["active"]:
+            state["active"] = False
+            if ph_alert_var:
+                send_HC3(ph_alert_var, "0", 0)
+        state["streak"] = 0
+
+
+def _check_delta_alert(pump_on, b, c, alert_enabled, state, fail_alert, delta_max_c, delta_alert_var):
+    # ALERTE ecart Tin/Tout anormal (pompe en marche uniquement) : a l'arret,
+    # l'eau ne circule plus, un grand ecart est normal (pas de brassage).
+    # `state` est un dict {"streak", "active"} mute en place.
+    if not alert_enabled:
+        if state["active"]:
+            state["active"] = False
+            if delta_alert_var:
+                send_HC3(delta_alert_var, "0", 0)
+        state["streak"] = 0
+    elif pump_on and b is not None and c is not None:
+        delta_tin_tout = c - b
+        if abs(delta_tin_tout) > delta_max_c:
+            state["streak"] += 1
+            if state["streak"] >= fail_alert and not state["active"]:
+                state["active"] = True
+                logger.error(
+                    "ALERTE ecart Tin/Tout anormal (pompe en marche): %.2f C (seuil %.2f C) Tin=%.2f Tout=%.2f",
+                    delta_tin_tout,
+                    delta_max_c,
+                    b,
+                    c,
+                )
+                if delta_alert_var:
+                    send_HC3(delta_alert_var, "1", 0)
+        else:
+            if state["active"]:
+                logger.info("Ecart Tin/Tout revenu dans la plage normale: %.2f C", delta_tin_tout)
+                if delta_alert_var:
+                    send_HC3(delta_alert_var, "0", 0)
+            state["streak"] = 0
+            state["active"] = False
+    else:
+        # Pompe a l'arret (ou etat inconnu) : ecart non surveille.
+        if state["active"]:
+            logger.info("Pompe arretee/etat inconnu: alerte ecart Tin/Tout levee")
+            if delta_alert_var:
+                send_HC3(delta_alert_var, "0", 0)
+        state["streak"] = 0
+        state["active"] = False
+
+
 def main():
 
     _setup_logging()
@@ -911,6 +1056,9 @@ def main():
         delta_max_c = float(os.getenv("I2C_FL_DELTA_MAX_C", "5"))
     except ValueError:
         delta_max_c = 5.0
+    # Variable globale HC3 optionnelle : source de verite du seuil d'ecart Tin/Tout.
+    delta_max_var = os.getenv("HC3_DELTA_MAX_VAR")
+    delta_max_c = _init_hc3_float_param(delta_max_c, delta_max_var)
     delta_alert_var = os.getenv("HC3_DELTA_ALERT_VAR")  # None => pas d'envoi HC3
     pump_device_id = os.getenv("HC3_PUMP_DEVICE_ID", "273")
 
@@ -927,12 +1075,19 @@ def main():
         recal_stable_min = float(os.getenv("I2C_FL_RECAL_STABLE_MIN", "15"))
     except ValueError:
         recal_stable_min = 15.0
+    # Variable globale HC3 optionnelle : source de verite du seuil de stabilite
+    # de Tin (voir cal_var_names plus bas pour le meme principe sur les offsets).
+    recal_stable_var = os.getenv("HC3_RECAL_STABLE_VAR")
+    recal_stable_c = _init_hc3_float_param(recal_stable_c, recal_stable_var)
     # Garde-fou : une correction plus grande que ce seuil n'est pas appliquee
     # automatiquement (probable panne sonde plutot que derive de calibrage).
     try:
         recal_max_delta_c = float(os.getenv("I2C_FL_RECAL_MAX_DELTA_C", "8"))
     except ValueError:
         recal_max_delta_c = 8.0
+    # Variable globale HC3 optionnelle : source de verite du garde-fou ci-dessus.
+    recal_max_delta_var = os.getenv("HC3_RECAL_MAX_DELTA_VAR")
+    recal_max_delta_c = _init_hc3_float_param(recal_max_delta_c, recal_max_delta_var)
     # Variable globale HC3 optionnelle : mise a 1 par l'utilisateur (bouton/
     # scene Fibaro) pour declencher un re-etalonnage manuel immediat.
     manual_recal_var = os.getenv("HC3_MANUAL_RECAL_VAR")
@@ -969,6 +1124,11 @@ def main():
         ph_max = float(os.getenv("I2C_FL_PH_MAX", "8.0"))
     except ValueError:
         ph_max = 8.0
+    # Variables globales HC3 optionnelles : source de verite de la plage pH.
+    ph_min_var = os.getenv("HC3_PH_MIN_VAR")
+    ph_min = _init_hc3_float_param(ph_min, ph_min_var)
+    ph_max_var = os.getenv("HC3_PH_MAX_VAR")
+    ph_max = _init_hc3_float_param(ph_max, ph_max_var)
     ph_alert_var = os.getenv("HC3_PH_ALERT_VAR")  # None => pas d'envoi HC3
 
     # Variables HC3 optionnelles d'activation/desactivation a chaud de chaque
@@ -1048,8 +1208,11 @@ def main():
     alert_active = {1: False, 2: False, 3: False}
     # Suivi de l'alerte d'ecart Tin/Tout (cycles consecutifs hors plage,
     # pompe en marche uniquement).
-    delta_alert_streak = 0
-    delta_alert_active = False
+    delta_alert_state = {"streak": 0, "active": False}
+    # File d'attente bornee des mesures dont l'envoi HC3 a echoue (coupure
+    # reseau/HC3 injoignable) : rejouees au debut de chaque cycle des que
+    # possible, dans l'ordre, sans reessayer en boucle si toujours en echec.
+    pending_hc3_sends = deque(maxlen=200)
     # Historique glissant de Tin calibree (horodatage, valeur) pour juger de
     # la stabilite avant un re-etalonnage automatique.
     tin_history = deque()
@@ -1058,11 +1221,10 @@ def main():
     # Alerte "corrections repetees anormales" (streak de re-etalonnages AUTO notables).
     recal_issue_active = bool(calibration_state.get("recal_issue_active")) if calibration_state else False
     # Suivi de l'alerte pH hors plage sure (mesure valide mais dangereuse).
-    ph_range_alert_streak = 0
+    ph_range_alert_state = {"streak": 0, "active": False}
     # Derniere valeur calibree effectivement envoyee a la HC3 par sonde (1=PH,
     # 2=Tin, 3=Tout), pour le seuil de sensibilite (dead-band) a l'envoi.
     last_sent_value = {1: None, 2: None, 3: None}
-    ph_range_alert_active = False
     # Etat (active/desactive) courant de chaque alerte, rafraichi depuis HC3
     # toutes les hc3_config_refresh_s secondes (cf. boucle principale).
     alert_enabled = {"captor": True, "delta": True, "ph": True, "recal": True}
@@ -1094,6 +1256,17 @@ def main():
 
                 heure_actuelle = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
+                # Rejoue les mesures dont l'envoi HC3 avait echoue (coupure reseau)
+                # avant d'envoyer la mesure courante : s'arrete au premier echec
+                # pour ne pas marteler une HC3 toujours injoignable.
+                while pending_hc3_sends:
+                    pending_var, pending_value, pending_offset = pending_hc3_sends[0]
+                    resp = send_HC3(pending_var, pending_value, pending_offset)
+                    if resp.status != "OK":
+                        break
+                    pending_hc3_sends.popleft()
+                    logger.info("Mesure en attente rejouee avec succes vers HC3: %s", pending_var)
+
                 # Rafraichit periodiquement (par defaut 60s) l'etalonnage et
                 # l'activation des alertes depuis la HC3 : permet un ajustement
                 # depuis Fibaro sans redemarrer le service.
@@ -1116,6 +1289,13 @@ def main():
                             cal_changed = True
                     if cal_changed:
                         _save_calibration_values(etalonnage)
+                    recal_stable_c = _refresh_hc3_float_param(recal_stable_var, recal_stable_c, "Seuil de stabilite Tin")
+                    ph_min = _refresh_hc3_float_param(ph_min_var, ph_min, "pH min")
+                    ph_max = _refresh_hc3_float_param(ph_max_var, ph_max, "pH max")
+                    delta_max_c = _refresh_hc3_float_param(delta_max_var, delta_max_c, "Seuil ecart Tin/Tout")
+                    recal_max_delta_c = _refresh_hc3_float_param(
+                        recal_max_delta_var, recal_max_delta_c, "Garde-fou correction max Tout"
+                    )
                     alert_enabled["captor"] = _hc3_alert_enabled(alert_enable_captor_var)
                     alert_enabled["delta"] = _hc3_alert_enabled(alert_enable_delta_var)
                     alert_enabled["ph"] = _hc3_alert_enabled(alert_enable_ph_var)
@@ -1239,38 +1419,9 @@ def main():
                     3: len(temp_samples.get(3, [])),
                 }
                 probe_names = {1: "pH", 2: "Tin", 3: "Tout"}
-                if alert_enabled["captor"]:
-                    for compteur, nb_valid in valid_counts.items():
-                        if nb_valid == 0:
-                            fail_streak[compteur] += 1
-                            if fail_streak[compteur] >= fail_alert and not alert_active[compteur]:
-                                alert_active[compteur] = True
-                                logger.error(
-                                    "ALERTE sonde %s: aucune mesure valide depuis %d cycles",
-                                    probe_names[compteur],
-                                    fail_streak[compteur],
-                                )
-                                if alert_var:
-                                    send_HC3(alert_var, "1", 0)
-                        else:
-                            if alert_active[compteur]:
-                                logger.info(
-                                    "Sonde %s de nouveau operationnelle apres %d cycles",
-                                    probe_names[compteur],
-                                    fail_streak[compteur],
-                                )
-                                if alert_var:
-                                    send_HC3(alert_var, "0", 0)
-                            fail_streak[compteur] = 0
-                            alert_active[compteur] = False
-                else:
-                    for compteur in valid_counts:
-                        if alert_active[compteur]:
-                            alert_active[compteur] = False
-                            if alert_var:
-                                send_HC3(alert_var, "0", 0)
-                        fail_streak[compteur] = 0
-
+                _check_captor_alert(
+                    valid_counts, alert_enabled["captor"], fail_streak, alert_active, fail_alert, alert_var, probe_names
+                )
 
                 # --- Etape 3 : envoi vers la HC3 dans l'ordre PH -> Tin -> Tout ---
                 a = None
@@ -1316,6 +1467,10 @@ def main():
                             print("\t-----> Etat du transfert: %s" % resp.status)
                         if resp.status == "OK":
                             last_sent_value[compteur] = resp.value if resp.value is not None else calibree
+                        else:
+                            # HC3 injoignable/en echec : la mesure sera rejouee au
+                            # debut d'un prochain cycle (cf. pending_hc3_sends).
+                            pending_hc3_sends.append((var_name, str(value), etalonnage[compteur - 1]))
                         valeur_locale = resp.value if resp.value is not None else calibree
                     else:
                         print(
@@ -1333,76 +1488,13 @@ def main():
 
 
                 # --- Alerte pH hors plage sure (mesure valide mais dangereuse) ---
-                if alert_enabled["ph"] and a is not None:
-                    if not (ph_min <= a <= ph_max):
-                        ph_range_alert_streak += 1
-                        if ph_range_alert_streak >= fail_alert and not ph_range_alert_active:
-                            ph_range_alert_active = True
-                            logger.error(
-                                "ALERTE pH hors plage sure: %.2f (plage attendue %.2f-%.2f)",
-                                a,
-                                ph_min,
-                                ph_max,
-                            )
-                            if ph_alert_var:
-                                send_HC3(ph_alert_var, "1", 0)
-                    else:
-                        if ph_range_alert_active:
-                            logger.info("pH revenu dans la plage normale: %.2f", a)
-                            if ph_alert_var:
-                                send_HC3(ph_alert_var, "0", 0)
-                        ph_range_alert_streak = 0
-                        ph_range_alert_active = False
-                elif not alert_enabled["ph"]:
-                    if ph_range_alert_active:
-                        ph_range_alert_active = False
-                        if ph_alert_var:
-                            send_HC3(ph_alert_var, "0", 0)
-                    ph_range_alert_streak = 0
+                _check_ph_range_alert(a, alert_enabled["ph"], ph_range_alert_state, fail_alert, ph_min, ph_max, ph_alert_var)
 
                 # --- Alerte ecart Tin/Tout anormal (pompe en marche uniquement) ---
                 # A l'arret, l'eau ne circule plus : un grand ecart est normal (pas
                 # de brassage). L'anomalie n'a de sens que pompe en marche.
                 pump_on = get_pump_state(pump_device_id)
-                if not alert_enabled["delta"]:
-                    if delta_alert_active:
-                        delta_alert_active = False
-                        if delta_alert_var:
-                            send_HC3(delta_alert_var, "0", 0)
-                    delta_alert_streak = 0
-                elif pump_on and b is not None and c is not None:
-                    delta_tin_tout = c - b
-                    if abs(delta_tin_tout) > delta_max_c:
-                        delta_alert_streak += 1
-                        if delta_alert_streak >= fail_alert and not delta_alert_active:
-                            delta_alert_active = True
-                            logger.error(
-                                "ALERTE ecart Tin/Tout anormal (pompe en marche): %.2f C (seuil %.2f C) Tin=%.2f Tout=%.2f",
-                                delta_tin_tout,
-                                delta_max_c,
-                                b,
-                                c,
-                            )
-                            if delta_alert_var:
-                                send_HC3(delta_alert_var, "1", 0)
-                    else:
-                        if delta_alert_active:
-                            logger.info(
-                                "Ecart Tin/Tout revenu dans la plage normale: %.2f C",
-                                delta_tin_tout,
-                            )
-                            if delta_alert_var:
-                                send_HC3(delta_alert_var, "0", 0)
-                        delta_alert_streak = 0
-                        delta_alert_active = False
-                else:
-                    # Pompe a l'arret (ou etat inconnu) : ecart non surveille.
-                    if delta_alert_active:
-                        logger.info("Pompe arretee/etat inconnu: alerte ecart Tin/Tout levee")
-                        if delta_alert_var:
-                            send_HC3(delta_alert_var, "0", 0)
-                    delta_alert_streak = 0
-                    delta_alert_active = False
+                _check_delta_alert(pump_on, b, c, alert_enabled["delta"], delta_alert_state, fail_alert, delta_max_c, delta_alert_var)
 
                 # --- Re-etalonnage de Tout (Tin reste la reference) ---
                 # Automatique (nuit, pompe a l'arret, Tin stable) ou manuel

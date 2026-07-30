@@ -176,6 +176,40 @@ sondes et l'envoi HC3 (mocké).
 
 ## Journal des évolutions
 
+- **2026-07-31** :
+  - Seuil de stabilité de Tin (déclencheur du ré-étalonnage auto) piloté
+    depuis Fibaro : `HC3_RECAL_STABLE_VAR`, même principe que l'étalonnage
+    global (source de vérité HC3 si présente, relue toutes les
+    `I2C_FL_HC3_CONFIG_REFRESH_S`, sinon publiée depuis
+    `I2C_FL_RECAL_STABLE_C`, défaut passé de 0.2 à 0.25°C).
+  - Plage de pH sûre, seuil d'écart Tin/Tout et garde-fou de correction max
+    également pilotables depuis Fibaro : `HC3_PH_MIN_VAR`/`HC3_PH_MAX_VAR`/
+    `HC3_DELTA_MAX_VAR`/`HC3_RECAL_MAX_DELTA_VAR` (nouveaux helpers génériques
+    `_init_hc3_float_param()`/`_refresh_hc3_float_param()`).
+  - Tampon de rejeu des mesures (`pending_hc3_sends`, 200 entrées max) : en
+    cas d'échec d'envoi HC3 (coupure réseau), la mesure est rejouée en début
+    de cycle suivant dès que possible, sans marteler une HC3 injoignable.
+  - Toutes les mesures envoyées à la HC3 sont désormais arrondies à 2
+    décimales (`send_HC3`), pour un affichage propre côté Fibaro (fin du bruit
+    flottant type `7.579999999999999`).
+  - Quick App "i2c-fl Dashboard" : tableau des alertes restructuré en liste
+    2 colonnes (nature + état fusionnés à gauche, bouton Actif/Désactivé à
+    droite), nouvelle section "Seuils d'alerte" (pH min/max, écart max
+    Tin/Tout, garde-fou correction, seuil de stabilité), affichage du pH à
+    2 décimales. Script `deploy/fibaro/deploy_quickapp.py` ajouté pour
+    redéployer le Quick App depuis l'API HC3 sans édition manuelle (régénère
+    systématiquement l'UI depuis les directives `--%%u:` du `.lua`).
+  - Ébauche de scène HC3 de notification push sur alerte
+    (`deploy/fibaro/i2c-fl-notify-scene.lua`), à créer manuellement dans
+    l'éditeur de scènes Fibaro (déclencheurs "Variable change" sur les 4
+    variables d'alerte).
+  - Refactor (partiel, volontairement prudent sur ce système en prod) :
+    extraction de `_check_captor_alert()`, `_check_ph_range_alert()` et
+    `_check_delta_alert()` hors de la boucle principale de `main()`.
+  - Tests unitaires de la logique de ré-étalonnage
+    (`tests/test_recalibration.py` : `_in_night_window`, `_is_tin_stable`,
+    `_perform_recalibration`), 52 tests au total avec `test_parsing.py`.
+
 - **2026-07-30** :
   - Seuil de sensibilité (dead-band) avant envoi HC3 : une mesure n'est
     renvoyée que si elle a varié d'au moins `I2C_FL_SEND_DELTA_PH` /
