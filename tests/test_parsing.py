@@ -122,6 +122,23 @@ class TestInRange(unittest.TestCase):
         self.assertFalse(i2c_fl._in_range(None, i2c_fl._PH_RANGE))
 
 
+class TestShouldSendToHC3(unittest.TestCase):
+    def test_premier_envoi_toujours_autorise(self):
+        self.assertTrue(i2c_fl._should_send_to_hc3(27.0, None, 0.25))
+
+    def test_variation_insuffisante_bloquee(self):
+        self.assertFalse(i2c_fl._should_send_to_hc3(27.10, 27.0, 0.25))
+
+    def test_variation_egale_au_seuil_autorisee(self):
+        self.assertTrue(i2c_fl._should_send_to_hc3(27.25, 27.0, 0.25))
+
+    def test_variation_negative_suffisante_autorisee(self):
+        self.assertTrue(i2c_fl._should_send_to_hc3(26.5, 27.0, 0.25))
+
+    def test_calibree_none_bloquee(self):
+        self.assertFalse(i2c_fl._should_send_to_hc3(None, 27.0, 0.25))
+
+
 class TestLoadEtalonnage(unittest.TestCase):
     def setUp(self):
         self._saved = {

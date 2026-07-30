@@ -95,6 +95,13 @@ systemd.
   `I2C_FL_PH_MIN`–`I2C_FL_PH_MAX` pendant `I2C_FL_FAIL_ALERT` cycles
   consécutifs, une alerte est journalisée (et optionnellement poussée vers
   `HC3_PH_ALERT_VAR`).
+- **Seuil de sensibilité avant envoi HC3** : une mesure n'est renvoyée à la
+  HC3 que si elle a varié d'au moins `I2C_FL_SEND_DELTA_PH` /
+  `I2C_FL_SEND_DELTA_TIN` / `I2C_FL_SEND_DELTA_TOUT` depuis le dernier envoi
+  effectivement transmis (évite de spammer la HC3 à chaque cycle pour du
+  bruit de mesure). N'affecte que l'envoi HC3 : les alertes, le
+  ré-étalonnage et le fichier de mesures continuent d'utiliser la mesure
+  locale de chaque cycle.
 
 ## Variables d'environnement (`/etc/default/i2c-fl`)
 
@@ -124,6 +131,9 @@ systemd.
 | `HC3_RECAL_ISSUE_VAR` | variable HC3 mise à 1/0 si corrections répétées anormales | — (logs seuls) |
 | `I2C_FL_PH_MIN` / `I2C_FL_PH_MAX` | plage de pH considérée sûre | 6.8 / 8.0 |
 | `HC3_PH_ALERT_VAR` | variable HC3 mise à 1/0 si pH hors plage sûre | — (logs seuls) |
+| `I2C_FL_SEND_DELTA_PH` | variation minimale de pH depuis le dernier envoi pour renvoyer à la HC3 | 0.3 |
+| `I2C_FL_SEND_DELTA_TIN` | variation minimale de Tin (°C) depuis le dernier envoi pour renvoyer à la HC3 | 0.25 |
+| `I2C_FL_SEND_DELTA_TOUT` | variation minimale de Tout (°C) depuis le dernier envoi pour renvoyer à la HC3 | 0.25 |
 
 Le fichier doit être protégé : `sudo chmod 600 /etc/default/i2c-fl` (il contient
 le mot de passe). Un modèle est fourni dans
@@ -166,6 +176,16 @@ sondes et l'envoi HC3 (mocké).
 
 ## Journal des évolutions
 
+- **2026-07-30** :
+  - Seuil de sensibilité (dead-band) avant envoi HC3 : une mesure n'est
+    renvoyée que si elle a varié d'au moins `I2C_FL_SEND_DELTA_PH` /
+    `I2C_FL_SEND_DELTA_TIN` / `I2C_FL_SEND_DELTA_TOUT` depuis le dernier envoi
+    effectivement transmis (défauts 0.3 / 0.25°C / 0.25°C). Objectif : éviter
+    de spammer la HC3 à chaque cycle (~15s) pour du bruit de mesure ; observé
+    en prod, réduction d'environ 114 à 3 envois HC3 sur 10 minutes en régime
+    stable. N'affecte que l'envoi HC3 (alertes, ré-étalonnage, fichier de
+    mesures continuent d'utiliser la mesure locale de chaque cycle).
+
 - **2026-07-29** :
   - Alerte d'écart Tin/Tout anormal, active uniquement pompe en marche
     (`I2C_FL_DELTA_MAX_C`, `HC3_DELTA_ALERT_VAR`, `HC3_PUMP_DEVICE_ID`).
@@ -181,4 +201,5 @@ sondes et l'envoi HC3 (mocké).
   - Alerte pH hors plage sûre (`I2C_FL_PH_MIN`/`I2C_FL_PH_MAX` /
     `HC3_PH_ALERT_VAR`).
   - Mise en place du suivi de version git local du dépôt (`/root/whitebox-raspberry-ezo`).
+
 

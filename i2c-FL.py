@@ -69,6 +69,13 @@ Variables d'environnement (via /etc/default/i2c-fl en systemd)
 - HC3_PH_ALERT_VAR : nom d'une variable globale HC3 mise a 1 quand le pH
   sort de la plage sure, 0 au retour a la normale (optionnel ; si absent,
   alerte seulement dans les logs).
+- I2C_FL_SEND_DELTA_PH, I2C_FL_SEND_DELTA_TIN, I2C_FL_SEND_DELTA_TOUT : seuils
+  de sensibilite (dead-band) ; une mesure n'est envoyee a la HC3 que si elle
+  varie d'au moins ce delta depuis le dernier envoi effectivement transmis
+  (evite les envois HC3 redondants a chaque cycle pour du simple bruit de
+  mesure). Ne s'applique qu'a l'envoi HC3 : alertes, re-etalonnage et fichier
+  de mesures continuent d'utiliser la mesure locale de chaque cycle
+  (optionnels ; defauts: 0.3 / 0.25 / 0.25).
 
 Re-etalonnage de Tout (Tin reste toujours la reference, jamais modifie)
 ------------------------------------------------------------------------
@@ -270,6 +277,17 @@ def _in_range(value: Optional[float], bounds) -> bool:
         return False
     lo, hi = bounds
     return lo <= value <= hi
+
+
+def _should_send_to_hc3(calibree: Optional[float], last_sent: Optional[float], delta: float) -> bool:
+    # Seuil de sensibilite (dead-band) : evite de renvoyer une valeur a la HC3
+    # a chaque cycle pour du simple bruit de mesure. Premier envoi (last_sent
+    # inconnu) toujours autorise.
+    if calibree is None:
+        return False
+    if last_sent is None:
+        return True
+    return abs(calibree - last_sent) >= delta
 
 
 
@@ -822,8 +840,28 @@ def main():
         ph_max = 8.0
     ph_alert_var = os.getenv("HC3_PH_ALERT_VAR")  # None => pas d'envoi HC3
 
+    # Seuils de sensibilite (dead-band) : n'envoie une mesure a la HC3 que si
+    # elle a varie d'au moins ce delta depuis le dernier envoi effectivement
+    # transmis (evite les envois HC3 redondants a chaque cycle pour du bruit
+    # de mesure). Ne s'applique qu'a l'envoi HC3 : les autres traitements
+    # (alertes, re-etalonnage, fichier de mesures) utilisent toujours la
+    # valeur mesuree localement a chaque cycle.
+    try:
+        send_delta_ph = float(os.getenv("I2C_FL_SEND_DELTA_PH", "0.3"))
+    except ValueError:
+        send_delta_ph = 0.3
+    try:
+        send_delta_tin = float(os.getenv("I2C_FL_SEND_DELTA_TIN", "0.25"))
+    except ValueError:
+        send_delta_tin = 0.25
+    try:
+        send_delta_tout = float(os.getenv("I2C_FL_SEND_DELTA_TOUT", "0.25"))
+    except ValueError:
+        send_delta_tout = 0.25
+    send_deltas = {1: send_delta_ph, 2: send_delta_tin, 3: send_delta_tout}
+
     logger.info(
-        "Polling configure interval=%ss ezo_wait=%ss file_interval=%ss samples=%d fail_alert=%d delta_max=%.2fC pump_device=%s recal_night=%s-%s recal_stable=%.2fC/%.0fmin recal_max_delta=%.2fC manual_var=%s recal_notable=%.2fC/%d issue_var=%s ph_range=%.2f-%.2f ph_alert_var=%s",
+        "Polling configure interval=%ss ezo_wait=%ss file_interval=%ss samples=%d fail_alert=%d delta_max=%.2fC pump_device=%s recal_night=%s-%s recal_stable=%.2fC/%.0fmin recal_max_delta=%.2fC manual_var=%s recal_notable=%.2fC/%d issue_var=%s ph_range=%.2f-%.2f ph_alert_var=%s send_delta_ph=%.2f send_delta_tin=%.2fC send_delta_tout=%.2fC",
         poll_interval_s,
         ezo_wait_s,
         file_interval_s,
@@ -843,6 +881,9 @@ def main():
         ph_min,
         ph_max,
         ph_alert_var or "aucune",
+        send_delta_ph,
+        send_delta_tin,
+        send_delta_tout,
     )
     if poll_interval_s < ezo_wait_s:
         print(
@@ -872,6 +913,9 @@ def main():
     recal_issue_active = bool(calibration_state.get("recal_issue_active")) if calibration_state else False
     # Suivi de l'alerte pH hors plage sure (mesure valide mais dangereuse).
     ph_range_alert_streak = 0
+    # Derniere valeur calibree effectivement envoyee a la HC3 par sonde (1=PH,
+    # 2=Tin, 3=Tout), pour le seuil de sensibilite (dead-band) a l'envoi.
+    last_sent_value = {1: None, 2: None, 3: None}
     ph_range_alert_active = False
 
     # Signale a systemd que le service est pret (Type=notify).
@@ -1046,40 +1090,46 @@ def main():
                         continue
 
                     print("\t-----> Valeur: %s" % value)
+                    calibree = value + etalonnage[compteur - 1]
 
                     if compteur == 1:
-                        print("\t-----> Transmission de la mesure de la sonde PH a la FIBARO HC3")
-                        resp = send_HC3("sensorPH", str(value), etalonnage[compteur - 1])
-                        last_hc3.append(("sensorPH", resp.status, resp.value))
-                        if resp.value is not None:
-                            print("\t-----> Etat du transfert de %f : %s" % (resp.value, resp.status))
-                        else:
-                            print("\t-----> Etat du transfert: %s" % resp.status)
-                        a = resp.value
+                        var_name, label = "sensorPH", "sonde PH"
                     elif compteur == 2:
-                        print(
-                            "\t-----> Transmission de la mesure de la temperature n°1 a la FIBARO HC3"
-                        )
-                        resp = send_HC3("sensorTin", str(value), etalonnage[compteur - 1])
-                        last_hc3.append(("sensorTin", resp.status, resp.value))
-                        if resp.value is not None:
-                            print("\t-----> Etat du transfert de %f : %s" % (resp.value, resp.status))
-                        else:
-                            print("\t-----> Etat du transfert: %s" % resp.status)
-                        b = resp.value
+                        var_name, label = "sensorTin", "temperature n°1"
                     elif compteur == 3:
-                        print(
-                            "\t-----> Transmission de la mesure de la temperature n°2 a la FIBARO HC3"
-                        )
-                        resp = send_HC3("sensorTout", str(value), etalonnage[compteur - 1])
-                        last_hc3.append(("sensorTout", resp.status, resp.value))
+                        var_name, label = "sensorTout", "temperature n°2"
+                    else:
+                        var_name, label = None, None
+
+                    if var_name is None:
+                        print("\t-----> Sonde trouvee non referencee '%s' !?!" % ID_Sonde)
+                        continue
+
+                    if _should_send_to_hc3(calibree, last_sent_value[compteur], send_deltas[compteur]):
+                        print("\t-----> Transmission de la mesure de la %s a la FIBARO HC3" % label)
+                        resp = send_HC3(var_name, str(value), etalonnage[compteur - 1])
+                        last_hc3.append((var_name, resp.status, resp.value))
                         if resp.value is not None:
                             print("\t-----> Etat du transfert de %f : %s" % (resp.value, resp.status))
                         else:
                             print("\t-----> Etat du transfert: %s" % resp.status)
-                        c = resp.value
+                        if resp.status == "OK":
+                            last_sent_value[compteur] = resp.value if resp.value is not None else calibree
+                        valeur_locale = resp.value if resp.value is not None else calibree
                     else:
-                        print("\t-----> Sonde trouvee non referencee '%s' !?!" % ID_Sonde)
+                        print(
+                            "\t-----> Variation < %.2f depuis le dernier envoi (%.3f), envoi HC3 ignore"
+                            % (send_deltas[compteur], calibree)
+                        )
+                        valeur_locale = calibree
+
+                    if compteur == 1:
+                        a = valeur_locale
+                    elif compteur == 2:
+                        b = valeur_locale
+                    elif compteur == 3:
+                        c = valeur_locale
+
 
                 # --- Alerte pH hors plage sure (mesure valide mais dangereuse) ---
                 if a is not None:
