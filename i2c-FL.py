@@ -53,8 +53,18 @@ Variables d'environnement (via /etc/default/i2c-fl en systemd)
   (optionnel ; defaut: 273). Utilise pour ne verifier l'ecart Tin/Tout
   que lorsque la pompe est effectivement en marche.
 - I2C_FL_RECAL_NIGHT_START, I2C_FL_RECAL_NIGHT_END : fenetre horaire "HH:MM"
-  pendant laquelle un re-etalonnage automatique de Tout peut avoir lieu
-  (optionnels ; defauts: 01:00 / 05:00).
+  pendant laquelle un re-etalonnage automatique de Tout (et du pH, voir
+  I2C_FL_RECAL_PH_TARGET plus bas) peut avoir lieu (optionnels ; defauts:
+  01:00 / 05:00).
+- I2C_FL_RECAL_PH_TARGET : valeur cible (defaut: 7.2) sur laquelle le pH est
+  recale lors du re-etalonnage AUTOMATIQUE nocturne (contrairement a Tout,
+  qui est recale sur Tin, le pH n'a pas de sonde de reference : on force
+  l'offset pour que la lecture calibree corresponde a cette cible). Ignore
+  si la lecture pH courante est hors de la plage sure (I2C_FL_PH_MIN/MAX).
+- HC3_RECAL_PH_TARGET_VAR : nom d'une variable globale HC3 numerique, source
+  de verite de I2C_FL_RECAL_PH_TARGET si presente (meme principe que
+  HC3_RECAL_STABLE_VAR : modifiable depuis Fibaro, relue toutes les
+  I2C_FL_HC3_CONFIG_REFRESH_S). Optionnelle.
 - I2C_FL_RECAL_STABLE_C, I2C_FL_RECAL_STABLE_MIN : variation maximale de Tin
   toleree (degres C) sur la duree (minutes) requise avant de considerer Tin
   stable (optionnels ; defauts: 0.2 / 15).
@@ -107,7 +117,8 @@ Variables d'environnement (via /etc/default/i2c-fl en systemd)
   (comportement historique). Relues toutes les I2C_FL_HC3_CONFIG_REFRESH_S.
 - I2C_FL_HC3_CONFIG_REFRESH_S : periode (secondes) a laquelle les variables
   HC3 de calibration et d'activation d'alertes ci-dessus sont relues
-  (optionnel ; defaut: 60).
+  (optionnel ; defaut: 10, aligne sur le cycle de mesure pour repercuter
+  une modification faite dans Fibaro des le cycle suivant, sans redemarrage).
 - I2C_FL_SEND_DELTA_PH, I2C_FL_SEND_DELTA_TIN, I2C_FL_SEND_DELTA_TOUT : seuils
   de sensibilite (dead-band) ; une mesure n'est envoyee a la HC3 que si elle
   varie d'au moins ce delta depuis le dernier envoi effectivement transmis
@@ -124,6 +135,14 @@ stagnante et devrait presenter une temperature identique aux deux sondes.
 L'offset resultant est persiste dans /root/i2c-FL-calibration.json (survit
 aux redemarrages) et chaque evenement est trace dans /root/OutputTinTout.txt
 (lignes "REETALONNAGE_AUTO"/"REETALONNAGE_MANUEL").
+
+Re-etalonnage du pH (cible fixe, uniquement lors du re-etalonnage AUTO)
+------------------------------------------------------------------------
+Le pH n'a pas de sonde de reference comme Tin/Tout : lors du meme evenement
+de re-etalonnage automatique nocturne, si la lecture pH courante est dans
+la plage sure, son offset est ajuste pour que la valeur calibree corresponde
+a I2C_FL_RECAL_PH_TARGET (defaut 7.2). Trace dans /root/OutputTinTout.txt
+(ligne "REETALONNAGE_AUTO_PH"). Ne s'applique jamais au re-etalonnage manuel.
 
 Note
 ----
@@ -838,6 +857,35 @@ def _perform_recalibration(
     return True, streak
 
 
+def _perform_ph_recalibration(
+    etalonnage: list,
+    ph_calibree: float,
+    ph_target: float,
+    heure_actuelle: str,
+) -> bool:
+    # Recale le pH sur une cible fixe (pas de sonde de reference disponible,
+    # contrairement a Tout qui est recale sur Tin). Uniquement en mode AUTO,
+    # appele depuis le meme evenement de re-etalonnage nocturne que Tout.
+    ancien = etalonnage[0]
+    correction = ph_target - ph_calibree
+    nouveau = ancien + correction
+    etalonnage[0] = nouveau
+    logger.warning(
+        "RE-ETALONNAGE AUTO de pH: offset %.3f -> %.3f (correction %+.2f, cible=%.2f pH_avant=%.2f)",
+        ancien,
+        nouveau,
+        correction,
+        ph_target,
+        ph_calibree,
+    )
+    measure_logger.info(
+        "%s REETALONNAGE_AUTO_PH: %.3f -> %.3f (cible=%.2f pH_avant=%.2f correction=%+.2f)"
+        % (heure_actuelle, ancien, nouveau, ph_target, ph_calibree, correction)
+    )
+    _save_calibration_values(etalonnage)
+    return True
+
+
 def _check_captor_alert(valid_counts, alert_enabled, fail_streak, alert_active, fail_alert, alert_var, probe_names):
     # Compte les cycles consecutifs sans mesure valide par sonde et declenche
     # une alerte au-dela de fail_alert cycles. fail_streak/alert_active sont
@@ -1131,6 +1179,16 @@ def main():
     ph_max = _init_hc3_float_param(ph_max, ph_max_var)
     ph_alert_var = os.getenv("HC3_PH_ALERT_VAR")  # None => pas d'envoi HC3
 
+    # Cible de recalage automatique du pH (voir _perform_ph_recalibration) :
+    # contrairement a Tout, le pH n'a pas de sonde de reference, on le force
+    # periodiquement sur une valeur connue.
+    try:
+        ph_target = float(os.getenv("I2C_FL_RECAL_PH_TARGET", "7.2"))
+    except ValueError:
+        ph_target = 7.2
+    ph_target_var = os.getenv("HC3_RECAL_PH_TARGET_VAR")
+    ph_target = _init_hc3_float_param(ph_target, ph_target_var)
+
     # Variables HC3 optionnelles d'activation/desactivation a chaud de chaque
     # alerte (voir _hc3_alert_enabled : absente ou a 1 => alerte active).
     alert_enable_captor_var = os.getenv("HC3_ALERT_ENABLE_CAPTOR_VAR")
@@ -1142,9 +1200,9 @@ def main():
     # possible). Absente ou a 1 => auto active (comportement historique).
     recal_auto_enable_var = os.getenv("HC3_RECAL_AUTO_ENABLE_VAR")
     try:
-        hc3_config_refresh_s = float(os.getenv("I2C_FL_HC3_CONFIG_REFRESH_S", "60"))
+        hc3_config_refresh_s = float(os.getenv("I2C_FL_HC3_CONFIG_REFRESH_S", "10"))
     except ValueError:
-        hc3_config_refresh_s = 60.0
+        hc3_config_refresh_s = 10.0
 
     # Seuils de sensibilite (dead-band) : n'envoie une mesure a la HC3 que si
     # elle a varie d'au moins ce delta depuis le dernier envoi effectivement
@@ -1167,7 +1225,7 @@ def main():
     send_deltas = {1: send_delta_ph, 2: send_delta_tin, 3: send_delta_tout}
 
     logger.info(
-        "Polling configure interval=%ss ezo_wait=%ss file_interval=%ss samples=%d fail_alert=%d delta_max=%.2fC pump_device=%s recal_night=%s-%s recal_stable=%.2fC/%.0fmin recal_max_delta=%.2fC manual_var=%s recal_notable=%.2fC/%d issue_var=%s ph_range=%.2f-%.2f ph_alert_var=%s send_delta_ph=%.2f send_delta_tin=%.2fC send_delta_tout=%.2fC",
+        "Polling configure interval=%ss ezo_wait=%ss file_interval=%ss samples=%d fail_alert=%d delta_max=%.2fC pump_device=%s recal_night=%s-%s recal_stable=%.2fC/%.0fmin recal_max_delta=%.2fC manual_var=%s recal_notable=%.2fC/%d issue_var=%s ph_range=%.2f-%.2f ph_target=%.2f ph_alert_var=%s send_delta_ph=%.2f send_delta_tin=%.2fC send_delta_tout=%.2fC hc3_config_refresh=%.0fs",
         poll_interval_s,
         ezo_wait_s,
         file_interval_s,
@@ -1186,10 +1244,12 @@ def main():
         recal_issue_var or "aucune",
         ph_min,
         ph_max,
+        ph_target,
         ph_alert_var or "aucune",
         send_delta_ph,
         send_delta_tin,
         send_delta_tout,
+        hc3_config_refresh_s,
     )
     if poll_interval_s < ezo_wait_s:
         print(
@@ -1296,6 +1356,7 @@ def main():
                     recal_max_delta_c = _refresh_hc3_float_param(
                         recal_max_delta_var, recal_max_delta_c, "Garde-fou correction max Tout"
                     )
+                    ph_target = _refresh_hc3_float_param(ph_target_var, ph_target, "Cible de recalage pH")
                     alert_enabled["captor"] = _hc3_alert_enabled(alert_enable_captor_var)
                     alert_enabled["delta"] = _hc3_alert_enabled(alert_enable_delta_var)
                     alert_enabled["ph"] = _hc3_alert_enabled(alert_enable_ph_var)
@@ -1555,6 +1616,12 @@ def main():
                             set_hc3_variable(recal_type_var, "AUTO")
                         if cal_var_names.get(2):
                             set_hc3_variable(cal_var_names[2], "%.4f" % etalonnage[2])
+                        # Recale aussi le pH sur sa cible fixe, lors du meme
+                        # evenement nocturne (pas de sonde de reference pour le pH).
+                        if a is not None and ph_min <= a <= ph_max:
+                            _perform_ph_recalibration(etalonnage, a, ph_target, heure_actuelle)
+                            if cal_var_names.get(0):
+                                set_hc3_variable(cal_var_names[0], "%.4f" % etalonnage[0])
                         if notable_streak is not None and alert_enabled["recal"]:
                             if (
                                 notable_streak >= recal_notable_streak_threshold

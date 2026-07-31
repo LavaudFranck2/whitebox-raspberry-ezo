@@ -14,42 +14,43 @@ Installation :
 
 Ce dashboard ne fait qu'afficher/modifier les variables globales HC3 deja
 utilisees par i2c-FL.py (aucune dependance reseau vers le Raspberry Pi).
+Les modifications faites ici sont prises en compte par i2c-FL.py au cycle de
+mesure suivant (quasi immediat, cf. I2C_FL_HC3_CONFIG_REFRESH_S).
 --]]
 
 --%%name="i2c-fl Dashboard"
 --%%type="com.fibaro.multilevelSensor"
---%%u:{label="lblSensorsTitle", text="--- Mesures (lecture seule) ---"}
---%%u:{button="lblPh", text="pH : --"}
---%%u:[{button="lblTin", text="Tin : -- °C"},{button="lblTout", text="Tout : -- °C"}]
---%%u:{label="lblCalTitle", text="--- Etalonnage global (unique, PH/Tin/Tout) ---"}
---%%u:{label="lblCalPh", text="Offset pH : --"}
---%%u:[{button="btnPhMinus", text="pH -0.05", onReleased="phMinus"},{button="btnPhPlus", text="pH +0.05", onReleased="phPlus"}]
---%%u:{label="lblCalTin", text="Offset Tin : --"}
---%%u:[{button="btnTinMinus", text="Tin -0.1", onReleased="tinMinus"},{button="btnTinPlus", text="Tin +0.1", onReleased="tinPlus"}]
---%%u:{label="lblCalTout", text="Offset Tout : --"}
---%%u:[{button="btnToutMinus", text="Tout -0.1", onReleased="toutMinus"},{button="btnToutPlus", text="Tout +0.1", onReleased="toutPlus"}]
---%%u:{label="lblRecalTitle", text="--- Re-etalonnage de Tout ---"}
---%%u:{label="lblRecalType", text="Dernier re-etalonnage : --"}
---%%u:{label="lblNightWindow", text="Fenetre auto nocturne : --"}
---%%u:{label="lblRecalAuto", text="Re-etalonnage auto nocturne : --"}
---%%u:[{button="btnToggleRecalAuto", text="Auto: ON/OFF", onReleased="toggleRecalAuto"},{button="btnRecal", text="Re-etalonner maintenant (manuel)", onReleased="triggerRecal"}]
---%%u:{label="lblRecalStable", text="Seuil stabilite Tin : --"}
---%%u:[{button="btnStableMinus", text="Seuil -0.05", onReleased="stableMinus"},{button="btnStablePlus", text="Seuil +0.05", onReleased="stablePlus"}]
---%%u:{label="lblThresholdTitle", text="--- Seuils d'alerte ---"}
---%%u:{label="lblPhMin", text="pH min : --"}
---%%u:[{button="btnPhMinMinus", text="pH min -0.1", onReleased="phMinMinus"},{button="btnPhMinPlus", text="pH min +0.1", onReleased="phMinPlus"}]
---%%u:{label="lblPhMax", text="pH max : --"}
---%%u:[{button="btnPhMaxMinus", text="pH max -0.1", onReleased="phMaxMinus"},{button="btnPhMaxPlus", text="pH max +0.1", onReleased="phMaxPlus"}]
---%%u:{label="lblDeltaMax", text="Ecart max Tin/Tout : --"}
---%%u:[{button="btnDeltaMaxMinus", text="Ecart -0.5", onReleased="deltaMaxMinus"},{button="btnDeltaMaxPlus", text="Ecart +0.5", onReleased="deltaMaxPlus"}]
+--%%u:{label="lblSensorsTitle", text="📊 Mesures"}
+--%%u:{label="lblSensors", text="💧 pH -- · 🌡️ Tin -- °C · 🌡️ Tout -- °C"}
+--%%u:{label="lblCalTitle", text="🎯 Étalonnage (pH / Tin / Tout)"}
+--%%u:{label="lblCalPh", text="pH : --"}
+--%%u:[{button="btnPhMinus", text="-0.05", onReleased="phMinus"},{button="btnPhPlus", text="+0.05", onReleased="phPlus"}]
+--%%u:{label="lblCalTin", text="Tin : --"}
+--%%u:[{button="btnTinMinus", text="-0.1", onReleased="tinMinus"},{button="btnTinPlus", text="+0.1", onReleased="tinPlus"}]
+--%%u:{label="lblCalTout", text="Tout : --"}
+--%%u:[{button="btnToutMinus", text="-0.1", onReleased="toutMinus"},{button="btnToutPlus", text="+0.1", onReleased="toutPlus"}]
+--%%u:{label="lblCalPhTarget", text="🎯 Cible recalage pH auto : --"}
+--%%u:[{button="btnPhTargetMinus", text="-0.1", onReleased="phTargetMinus"},{button="btnPhTargetPlus", text="+0.1", onReleased="phTargetPlus"}]
+--%%u:{label="lblRecalTitle", text="🌙 Re-étalonnage auto (Tout + pH)"}
+--%%u:{label="lblRecalType", text="Dernier : --"}
+--%%u:{label="lblNightWindow", text="Fenêtre nocturne : --"}
+--%%u:{label="lblRecalAuto", text="Auto nocturne : --"}
+--%%u:[{button="btnToggleRecalAuto", text="Activer/Désactiver", onReleased="toggleRecalAuto"},{button="btnRecal", text="🔧 Recaler maintenant", onReleased="triggerRecal"}]
+--%%u:{label="lblRecalStable", text="Seuil stabilité Tin : --"}
+--%%u:[{button="btnStableMinus", text="-0.05", onReleased="stableMinus"},{button="btnStablePlus", text="+0.05", onReleased="stablePlus"}]
+--%%u:{label="lblThresholdTitle", text="⚠️ Seuils d'alerte"}
+--%%u:{label="lblPhRange", text="Plage pH sûre : --"}
+--%%u:[{button="btnPhMinMinus", text="min -0.1", onReleased="phMinMinus"},{button="btnPhMinPlus", text="min +0.1", onReleased="phMinPlus"},{button="btnPhMaxMinus", text="max -0.1", onReleased="phMaxMinus"},{button="btnPhMaxPlus", text="max +0.1", onReleased="phMaxPlus"}]
+--%%u:{label="lblDeltaMax", text="Écart max Tin/Tout : --"}
+--%%u:[{button="btnDeltaMaxMinus", text="-0.5", onReleased="deltaMaxMinus"},{button="btnDeltaMaxPlus", text="+0.5", onReleased="deltaMaxPlus"}]
 --%%u:{label="lblRecalMaxDelta", text="Garde-fou correction max : --"}
---%%u:[{button="btnRecalMaxDeltaMinus", text="Garde-fou -0.5", onReleased="recalMaxDeltaMinus"},{button="btnRecalMaxDeltaPlus", text="Garde-fou +0.5", onReleased="recalMaxDeltaPlus"}]
---%%u:{label="lblAlertTitle", text="--- Alertes ---"}
+--%%u:[{button="btnRecalMaxDeltaMinus", text="-0.5", onReleased="recalMaxDeltaMinus"},{button="btnRecalMaxDeltaPlus", text="+0.5", onReleased="recalMaxDeltaPlus"}]
+--%%u:{label="lblAlertTitle", text="🚨 Alertes"}
 --%%u:[{label="lblAlertCaptorName", text="Panne capteur : --"},{button="btnToggleCaptor", text="--", onReleased="toggleCaptor"}]
---%%u:[{label="lblAlertDeltaName", text="Ecart Tin/Tout : --"},{button="btnToggleDelta", text="--", onReleased="toggleDelta"}]
+--%%u:[{label="lblAlertDeltaName", text="Écart Tin/Tout : --"},{button="btnToggleDelta", text="--", onReleased="toggleDelta"}]
 --%%u:[{label="lblAlertPhName", text="pH hors plage : --"},{button="btnTogglePh", text="--", onReleased="togglePh"}]
---%%u:[{label="lblAlertRecalName", text="Derive recalibrage : --"},{button="btnToggleRecal", text="--", onReleased="toggleRecal"}]
---%%u:{button="btnRefresh", text="Rafraichir maintenant", onReleased="refresh"}
+--%%u:[{label="lblAlertRecalName", text="Dérive recalibrage : --"},{button="btnToggleRecal", text="--", onReleased="toggleRecal"}]
+--%%u:{button="btnRefresh", text="🔄 Rafraîchir", onReleased="refresh"}
 
 -- Noms des variables globales HC3 utilisees par i2c-FL.py (doivent
 -- correspondre a /etc/default/i2c-fl sur le Raspberry Pi).
@@ -59,6 +60,7 @@ local VAR_SENSOR_TOUT = "sensorTout"
 local VAR_CAL_PH = "HC3_CAL_PH_VAR"
 local VAR_CAL_TIN = "HC3_CAL_TIN_VAR"
 local VAR_CAL_TOUT = "HC3_CAL_TOUT_VAR"
+local VAR_RECAL_PH_TARGET = "HC3_RECAL_PH_TARGET_VAR"
 local VAR_RECAL_TYPE = "HC3_RECAL_TYPE_VAR"
 local VAR_RECAL_NIGHT_START = "HC3_RECAL_NIGHT_START_VAR"
 local VAR_RECAL_NIGHT_END = "HC3_RECAL_NIGHT_END_VAR"
@@ -125,43 +127,50 @@ function QuickApp:toggleEnable(name)
   self:refresh()
 end
 
+-- "✅ Active"/"⛔ Désactivée" pour une alerte : lisible d'un coup d'oeil.
+function QuickApp:enableLabel(name)
+  return self:onOff(name) == "ACTIVE" and "✅ Active" or "⛔ Désactivée"
+end
+
 function QuickApp:refresh()
-  self:updateView("lblPh", "text", "pH : " .. self:formatNumber(VAR_SENSOR_PH))
-  self:updateView("lblTin", "text", "Tin : " .. self:formatTemperature(VAR_SENSOR_TIN))
-  self:updateView("lblTout", "text", "Tout : " .. self:formatTemperature(VAR_SENSOR_TOUT))
+  self:updateView("lblSensors", "text",
+    "💧 pH " .. self:formatNumber(VAR_SENSOR_PH) ..
+      " · 🌡️ Tin " .. self:formatTemperature(VAR_SENSOR_TIN) ..
+      " · 🌡️ Tout " .. self:formatTemperature(VAR_SENSOR_TOUT))
 
-  self:updateView("lblCalPh", "text", "Offset pH : " .. string.format("%.3f", self:readNumber(VAR_CAL_PH, 0)))
-  self:updateView("lblCalTin", "text", "Offset Tin : " .. string.format("%.3f", self:readNumber(VAR_CAL_TIN, 0)) .. " °C")
-  self:updateView("lblCalTout", "text", "Offset Tout : " .. string.format("%.3f", self:readNumber(VAR_CAL_TOUT, 0)) .. " °C")
+  self:updateView("lblCalPh", "text", "pH : " .. string.format("%.3f", self:readNumber(VAR_CAL_PH, 0)))
+  self:updateView("lblCalTin", "text", "Tin : " .. string.format("%.3f", self:readNumber(VAR_CAL_TIN, 0)) .. " °C")
+  self:updateView("lblCalTout", "text", "Tout : " .. string.format("%.3f", self:readNumber(VAR_CAL_TOUT, 0)) .. " °C")
+  self:updateView("lblCalPhTarget", "text", "🎯 Cible recalage pH auto : " .. string.format("%.2f", self:readNumber(VAR_RECAL_PH_TARGET, 7.2)))
 
-  self:updateView("lblRecalType", "text", "Dernier re-etalonnage : " .. tostring(self:readVar(VAR_RECAL_TYPE) or "AUCUN"))
+  self:updateView("lblRecalType", "text", "Dernier : " .. tostring(self:readVar(VAR_RECAL_TYPE) or "AUCUN"))
   self:updateView(
     "lblNightWindow",
     "text",
-    "Fenetre auto nocturne : " .. tostring(self:readVar(VAR_RECAL_NIGHT_START) or "--") ..
+    "Fenêtre nocturne : " .. tostring(self:readVar(VAR_RECAL_NIGHT_START) or "--") ..
       " - " .. tostring(self:readVar(VAR_RECAL_NIGHT_END) or "--")
   )
-  self:updateView("lblRecalAuto", "text", "Re-etalonnage auto nocturne : " .. self:onOff(VAR_ENABLE_RECAL_AUTO))
+  self:updateView("lblRecalAuto", "text", "Auto nocturne : " .. self:enableLabel(VAR_ENABLE_RECAL_AUTO))
   self:updateView("btnToggleRecalAuto", "text",
-    "Auto: " .. self:onOff(VAR_ENABLE_RECAL_AUTO) .. " (cliquer pour " ..
-      (self:onOff(VAR_ENABLE_RECAL_AUTO) == "ACTIVE" and "desactiver" or "activer") .. ")")
-  self:updateView("lblRecalStable", "text", "Seuil stabilite Tin : " .. string.format("%.3f", self:readNumber(VAR_RECAL_STABLE, 0.2)) .. " °C")
+    self:onOff(VAR_ENABLE_RECAL_AUTO) == "ACTIVE" and "⛔ Désactiver l'auto" or "✅ Activer l'auto")
+  self:updateView("lblRecalStable", "text", "Seuil stabilité Tin : " .. string.format("%.3f", self:readNumber(VAR_RECAL_STABLE, 0.2)) .. " °C")
 
-  self:updateView("lblPhMin", "text", "pH min : " .. string.format("%.2f", self:readNumber(VAR_PH_MIN, 6.8)))
-  self:updateView("lblPhMax", "text", "pH max : " .. string.format("%.2f", self:readNumber(VAR_PH_MAX, 8.0)))
-  self:updateView("lblDeltaMax", "text", "Ecart max Tin/Tout : " .. string.format("%.2f", self:readNumber(VAR_DELTA_MAX, 5.0)) .. " °C")
+  self:updateView("lblPhRange", "text",
+    "Plage pH sûre : " .. string.format("%.2f", self:readNumber(VAR_PH_MIN, 6.8)) ..
+      " - " .. string.format("%.2f", self:readNumber(VAR_PH_MAX, 8.0)))
+  self:updateView("lblDeltaMax", "text", "Écart max Tin/Tout : " .. string.format("%.2f", self:readNumber(VAR_DELTA_MAX, 5.0)) .. " °C")
   self:updateView("lblRecalMaxDelta", "text", "Garde-fou correction max : " .. string.format("%.2f", self:readNumber(VAR_RECAL_MAX_DELTA, 8.0)) .. " °C")
 
   -- Liste des alertes : chaque ligne = nature (+ etat courant) et activation (bouton Active/Desactive).
   -- Comparaison numerique (pas de string "1" exact) : robuste au format "1.00" envoye par i2c-FL.py.
-  self:updateView("lblAlertCaptorName", "text", "Panne capteur : " .. (self:readNumber(VAR_ALERT_CAPTOR, 0) == 1 and "EN ALERTE" or "ok"))
-  self:updateView("btnToggleCaptor", "text", self:onOff(VAR_ENABLE_CAPTOR) == "ACTIVE" and "Active" or "Desactive")
-  self:updateView("lblAlertDeltaName", "text", "Ecart Tin/Tout : " .. (self:readNumber(VAR_ALERT_DELTA, 0) == 1 and "EN ALERTE" or "ok"))
-  self:updateView("btnToggleDelta", "text", self:onOff(VAR_ENABLE_DELTA) == "ACTIVE" and "Active" or "Desactive")
-  self:updateView("lblAlertPhName", "text", "pH hors plage : " .. (self:readNumber(VAR_ALERT_PH, 0) == 1 and "EN ALERTE" or "ok"))
-  self:updateView("btnTogglePh", "text", self:onOff(VAR_ENABLE_PH) == "ACTIVE" and "Active" or "Desactive")
-  self:updateView("lblAlertRecalName", "text", "Derive recalibrage : " .. (self:readNumber(VAR_ALERT_RECAL, 0) == 1 and "EN ALERTE" or "ok"))
-  self:updateView("btnToggleRecal", "text", self:onOff(VAR_ENABLE_RECAL) == "ACTIVE" and "Active" or "Desactive")
+  self:updateView("lblAlertCaptorName", "text", "Panne capteur : " .. (self:readNumber(VAR_ALERT_CAPTOR, 0) == 1 and "🚨 EN ALERTE" or "✅ ok"))
+  self:updateView("btnToggleCaptor", "text", self:enableLabel(VAR_ENABLE_CAPTOR))
+  self:updateView("lblAlertDeltaName", "text", "Écart Tin/Tout : " .. (self:readNumber(VAR_ALERT_DELTA, 0) == 1 and "🚨 EN ALERTE" or "✅ ok"))
+  self:updateView("btnToggleDelta", "text", self:enableLabel(VAR_ENABLE_DELTA))
+  self:updateView("lblAlertPhName", "text", "pH hors plage : " .. (self:readNumber(VAR_ALERT_PH, 0) == 1 and "🚨 EN ALERTE" or "✅ ok"))
+  self:updateView("btnTogglePh", "text", self:enableLabel(VAR_ENABLE_PH))
+  self:updateView("lblAlertRecalName", "text", "Dérive recalibrage : " .. (self:readNumber(VAR_ALERT_RECAL, 0) == 1 and "🚨 EN ALERTE" or "✅ ok"))
+  self:updateView("btnToggleRecal", "text", self:enableLabel(VAR_ENABLE_RECAL))
 
   fibaro.setTimeout(REFRESH_MS, function() self:refresh() end)
 end
@@ -188,6 +197,9 @@ function QuickApp:tinMinus() self:writeVar(VAR_CAL_TIN, string.format("%.4f", se
 function QuickApp:tinPlus() self:writeVar(VAR_CAL_TIN, string.format("%.4f", self:readNumber(VAR_CAL_TIN, 0) + 0.1)); self:refresh() end
 function QuickApp:toutMinus() self:writeVar(VAR_CAL_TOUT, string.format("%.4f", self:readNumber(VAR_CAL_TOUT, 0) - 0.1)); self:refresh() end
 function QuickApp:toutPlus() self:writeVar(VAR_CAL_TOUT, string.format("%.4f", self:readNumber(VAR_CAL_TOUT, 0) + 0.1)); self:refresh() end
+
+function QuickApp:phTargetMinus() self:writeVar(VAR_RECAL_PH_TARGET, string.format("%.2f", self:readNumber(VAR_RECAL_PH_TARGET, 7.2) - 0.1)); self:refresh() end
+function QuickApp:phTargetPlus() self:writeVar(VAR_RECAL_PH_TARGET, string.format("%.2f", self:readNumber(VAR_RECAL_PH_TARGET, 7.2) + 0.1)); self:refresh() end
 
 function QuickApp:stableMinus()
   local v = math.max(0.05, self:readNumber(VAR_RECAL_STABLE, 0.2) - 0.05)
