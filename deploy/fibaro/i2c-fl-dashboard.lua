@@ -46,10 +46,12 @@ mesure suivant (quasi immediat, cf. I2C_FL_HC3_CONFIG_REFRESH_S).
 --%%u:{label="lblRecalMaxDelta", text="Garde-fou correction max : --"}
 --%%u:[{button="btnRecalMaxDeltaMinus", text="-0.5", onReleased="recalMaxDeltaMinus"},{button="btnRecalMaxDeltaPlus", text="+0.5", onReleased="recalMaxDeltaPlus"}]
 --%%u:{label="lblAlertTitle", text="🚨 Alertes"}
+--%%u:{label="lblNoAlerts", text="✅ Aucune alerte active"}
 --%%u:[{label="lblAlertCaptorName", text="Panne capteur : --"},{button="btnToggleCaptor", text="--", onReleased="toggleCaptor"}]
 --%%u:[{label="lblAlertDeltaName", text="Écart Tin/Tout : --"},{button="btnToggleDelta", text="--", onReleased="toggleDelta"}]
 --%%u:[{label="lblAlertPhName", text="pH hors plage : --"},{button="btnTogglePh", text="--", onReleased="togglePh"}]
 --%%u:[{label="lblAlertRecalName", text="Dérive recalibrage : --"},{button="btnToggleRecal", text="--", onReleased="toggleRecal"}]
+--%%u:{label="lblAlertMailName", text="Emails de synthèse : --"}
 --%%u:{button="btnRefresh", text="🔄 Rafraîchir", onReleased="refresh"}
 
 -- Noms des variables globales HC3 utilisees par i2c-FL.py (doivent
@@ -74,6 +76,7 @@ local VAR_ALERT_CAPTOR = "HC3_ALERT_VAR"
 local VAR_ALERT_DELTA = "HC3_DELTA_ALERT_VAR"
 local VAR_ALERT_PH = "HC3_PH_ALERT_VAR"
 local VAR_ALERT_RECAL = "HC3_RECAL_ISSUE_VAR"
+local VAR_ALERT_MAIL = "HC3_MAIL_ALERT_VAR"
 local VAR_ENABLE_CAPTOR = "HC3_ALERT_ENABLE_CAPTOR_VAR"
 local VAR_ENABLE_DELTA = "HC3_ALERT_ENABLE_DELTA_VAR"
 local VAR_ENABLE_PH = "HC3_ALERT_ENABLE_PH_VAR"
@@ -161,16 +164,29 @@ function QuickApp:refresh()
   self:updateView("lblDeltaMax", "text", "Écart max Tin/Tout : " .. string.format("%.2f", self:readNumber(VAR_DELTA_MAX, 5.0)) .. " °C")
   self:updateView("lblRecalMaxDelta", "text", "Garde-fou correction max : " .. string.format("%.2f", self:readNumber(VAR_RECAL_MAX_DELTA, 8.0)) .. " °C")
 
-  -- Liste des alertes : chaque ligne = nature (+ etat courant) et activation (bouton Active/Desactive).
-  -- Comparaison numerique (pas de string "1" exact) : robuste au format "1.00" envoye par i2c-FL.py.
-  self:updateView("lblAlertCaptorName", "text", "Panne capteur : " .. (self:readNumber(VAR_ALERT_CAPTOR, 0) == 1 and "🚨 EN ALERTE" or "✅ ok"))
-  self:updateView("btnToggleCaptor", "text", self:enableLabel(VAR_ENABLE_CAPTOR))
-  self:updateView("lblAlertDeltaName", "text", "Écart Tin/Tout : " .. (self:readNumber(VAR_ALERT_DELTA, 0) == 1 and "🚨 EN ALERTE" or "✅ ok"))
-  self:updateView("btnToggleDelta", "text", self:enableLabel(VAR_ENABLE_DELTA))
-  self:updateView("lblAlertPhName", "text", "pH hors plage : " .. (self:readNumber(VAR_ALERT_PH, 0) == 1 and "🚨 EN ALERTE" or "✅ ok"))
-  self:updateView("btnTogglePh", "text", self:enableLabel(VAR_ENABLE_PH))
-  self:updateView("lblAlertRecalName", "text", "Dérive recalibrage : " .. (self:readNumber(VAR_ALERT_RECAL, 0) == 1 and "🚨 EN ALERTE" or "✅ ok"))
-  self:updateView("btnToggleRecal", "text", self:enableLabel(VAR_ENABLE_RECAL))
+  -- Liste des alertes : seules les alertes actuellement actives sont affichees
+  -- (label + bouton d'activation le cas echeant) ; sinon, message "aucune alerte".
+  local alerts = {
+    { label = "lblAlertCaptorName", button = "btnToggleCaptor", name = "Panne capteur", varAlert = VAR_ALERT_CAPTOR, varEnable = VAR_ENABLE_CAPTOR },
+    { label = "lblAlertDeltaName", button = "btnToggleDelta", name = "Écart Tin/Tout", varAlert = VAR_ALERT_DELTA, varEnable = VAR_ENABLE_DELTA },
+    { label = "lblAlertPhName", button = "btnTogglePh", name = "pH hors plage", varAlert = VAR_ALERT_PH, varEnable = VAR_ENABLE_PH },
+    { label = "lblAlertRecalName", button = "btnToggleRecal", name = "Dérive recalibrage", varAlert = VAR_ALERT_RECAL, varEnable = VAR_ENABLE_RECAL },
+    { label = "lblAlertMailName", name = "Emails de synthèse", varAlert = VAR_ALERT_MAIL },
+  }
+
+  local activeCount = 0
+  for _, a in ipairs(alerts) do
+    -- Comparaison numerique (pas de string "1" exact) : robuste au format "1.00" envoye par i2c-FL.py.
+    local isActive = self:readNumber(a.varAlert, 0) == 1
+    if isActive then activeCount = activeCount + 1 end
+    self:updateView(a.label, "text", a.name .. " : 🚨 EN ALERTE")
+    self:updateView(a.label, "visible", isActive)
+    if a.button then
+      self:updateView(a.button, "text", self:enableLabel(a.varEnable))
+      self:updateView(a.button, "visible", isActive)
+    end
+  end
+  self:updateView("lblNoAlerts", "visible", activeCount == 0)
 
   fibaro.setTimeout(REFRESH_MS, function() self:refresh() end)
 end
