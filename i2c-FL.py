@@ -120,6 +120,13 @@ Variables d'environnement (via /etc/default/i2c-fl en systemd)
   HC3 de calibration et d'activation d'alertes ci-dessus sont relues
   (optionnel ; defaut: 10, aligne sur le cycle de mesure pour repercuter
   une modification faite dans Fibaro des le cycle suivant, sans redemarrage).
+- HC3_PUSH_RECIPIENTS : liste d'identifiants utilisateur HC3 (separes par des
+  virgules) recevant une notification push native (centre de notifications
+  Fibaro, relayee vers l'application mobile) a chaque activation/levee d'une
+  des 5 alertes (capteur, ecart Tin/Tout, pH, derive de re-etalonnage). Envoi
+  best-effort : une erreur reseau/HC3 est journalisee mais n'interrompt jamais
+  le cycle de mesure (optionnel ; si absent, pas de push, alertes toujours
+  disponibles via les variables globales HC3_*_ALERT_VAR ci-dessus).
 - I2C_FL_SEND_DELTA_PH, I2C_FL_SEND_DELTA_TIN, I2C_FL_SEND_DELTA_TOUT : seuils
   de sensibilite (dead-band) ; une mesure n'est envoyee a la HC3 que si elle
   varie d'au moins ce delta depuis le dernier envoi effectivement transmis
@@ -597,6 +604,53 @@ def set_hc3_variable(variable_id: str, value: str) -> bool:
     return False
 
 
+def send_hc3_push(title: str, text: str) -> None:
+    # Notification push native HC3 (centre de notifications, relaye vers
+    # l'application mobile des destinataires configures). Best-effort : ne
+    # doit jamais interrompre le cycle de mesure (erreurs seulement journalisees).
+    username = os.getenv("HC3_USERNAME")
+    password = os.getenv("HC3_PASSWORD")
+    adresse_ip = os.getenv("HC3_HOST")
+    if not (username and password and adresse_ip):
+        return
+    recipients = [r.strip() for r in os.getenv("HC3_PUSH_RECIPIENTS", "").split(",") if r.strip()]
+    if not recipients:
+        return
+    # Le type "GenericDeviceNotification" exige un deviceId associe (erreur 400
+    # sinon) : on rattache toutes les notifications i2c-fl a la pompe de
+    # filtration, seul accessoire HC3 representatif du systeme piscine.
+    try:
+        pump_device_id = int(os.getenv("HC3_PUMP_DEVICE_ID", "273"))
+    except ValueError:
+        pump_device_id = 273
+
+    url = f"http://{adresse_ip}/api/notificationCenter"
+    for recipient in recipients:
+        try:
+            recipient_id = int(recipient)
+        except ValueError:
+            logger.warning("HC3_PUSH_RECIPIENTS: identifiant invalide ignore: %r", recipient)
+            continue
+        payload = {
+            "type": "GenericDeviceNotification",
+            "priority": "warning",
+            "recipient": recipient_id,
+            "data": {"deviceId": pump_device_id, "title": title, "text": text},
+        }
+        try:
+            response = _HC3_SESSION.post(url, auth=(username, password), json=payload, timeout=(3.0, 5.0))
+        except requests.RequestException as exc:
+            logger.warning("Erreur reseau HC3 (push %r destinataire=%s): %s", title, recipient_id, exc)
+            continue
+        if response.status_code != 200:
+            logger.warning(
+                "Push HC3 echec (status=%s) destinataire=%s: %s",
+                response.status_code,
+                recipient_id,
+                (response.text or "")[:300],
+            )
+
+
 def print_devices(device_list, device):
     for i in device_list:
         if(i == device):
@@ -907,6 +961,10 @@ def _check_captor_alert(valid_counts, alert_enabled, fail_streak, alert_active, 
                     )
                     if alert_var:
                         send_HC3(alert_var, "1", 0)
+                    send_hc3_push(
+                        "Alerte capteur i2c-fl",
+                        f"Sonde {probe_names[compteur]} : aucune mesure valide depuis {fail_streak[compteur]} cycles.",
+                    )
             else:
                 if alert_active[compteur]:
                     logger.info(
@@ -916,6 +974,10 @@ def _check_captor_alert(valid_counts, alert_enabled, fail_streak, alert_active, 
                     )
                     if alert_var:
                         send_HC3(alert_var, "0", 0)
+                    send_hc3_push(
+                        "Alerte capteur i2c-fl",
+                        f"Sonde {probe_names[compteur]} de nouveau operationnelle.",
+                    )
                 fail_streak[compteur] = 0
                 alert_active[compteur] = False
     else:
@@ -940,11 +1002,13 @@ def _check_ph_range_alert(a, alert_enabled, state, fail_alert, ph_min, ph_max, p
                 )
                 if ph_alert_var:
                     send_HC3(ph_alert_var, "1", 0)
+                send_hc3_push("Alerte pH i2c-fl", f"pH hors plage sure: {a:.2f} (plage {ph_min:.2f}-{ph_max:.2f}).")
         else:
             if state["active"]:
                 logger.info("pH revenu dans la plage normale: %.2f", a)
                 if ph_alert_var:
                     send_HC3(ph_alert_var, "0", 0)
+                send_hc3_push("Alerte pH i2c-fl", f"pH revenu dans la plage normale: {a:.2f}.")
             state["streak"] = 0
             state["active"] = False
     elif not alert_enabled:
@@ -980,11 +1044,19 @@ def _check_delta_alert(pump_on, b, c, alert_enabled, state, fail_alert, delta_ma
                 )
                 if delta_alert_var:
                     send_HC3(delta_alert_var, "1", 0)
+                send_hc3_push(
+                    "Alerte ecart Tin/Tout i2c-fl",
+                    f"Ecart Tin/Tout anormal (pompe en marche): {delta_tin_tout:.2f} C (seuil {delta_max_c:.2f} C).",
+                )
         else:
             if state["active"]:
                 logger.info("Ecart Tin/Tout revenu dans la plage normale: %.2f C", delta_tin_tout)
                 if delta_alert_var:
                     send_HC3(delta_alert_var, "0", 0)
+                send_hc3_push(
+                    "Alerte ecart Tin/Tout i2c-fl",
+                    f"Ecart Tin/Tout revenu dans la plage normale: {delta_tin_tout:.2f} C.",
+                )
             state["streak"] = 0
             state["active"] = False
     else:
@@ -993,6 +1065,7 @@ def _check_delta_alert(pump_on, b, c, alert_enabled, state, fail_alert, delta_ma
             logger.info("Pompe arretee/etat inconnu: alerte ecart Tin/Tout levee")
             if delta_alert_var:
                 send_HC3(delta_alert_var, "0", 0)
+            send_hc3_push("Alerte ecart Tin/Tout i2c-fl", "Pompe arretee: alerte ecart Tin/Tout levee.")
         state["streak"] = 0
         state["active"] = False
 
@@ -1649,6 +1722,11 @@ def main():
                                 _set_recal_issue_flag(True)
                                 if recal_issue_var:
                                     send_HC3(recal_issue_var, "1", 0)
+                                send_hc3_push(
+                                    "Alerte re-etalonnage i2c-fl",
+                                    f"{notable_streak} re-etalonnages AUTO consecutifs ont necessite une "
+                                    f"correction >{recal_notable_c:.2f} C sur Tout : probable probleme materiel.",
+                                )
                             elif notable_streak == 0 and recal_issue_active:
                                 recal_issue_active = False
                                 logger.info(
@@ -1657,6 +1735,10 @@ def main():
                                 _set_recal_issue_flag(False)
                                 if recal_issue_var:
                                     send_HC3(recal_issue_var, "0", 0)
+                                send_hc3_push(
+                                    "Alerte re-etalonnage i2c-fl",
+                                    "Corrections de calibrage Tout revenues a une amplitude normale.",
+                                )
 
                 # Ecrit dans le fichier uniquement toutes les X secondes
                 now_ts = time.time()
