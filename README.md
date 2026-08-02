@@ -176,6 +176,35 @@ sondes et l'envoi HC3 (mocké).
 
 ## Journal des évolutions
 
+- **2026-08-02** :
+  - Ré-étalonnage MANUEL du pH corrigé : il ne recalait auparavant que Tout,
+    pas le pH (seul l'AUTO nocturne le faisait). `_perform_ph_recalibration()`
+    accepte désormais un paramètre `reason` ("AUTO"/"MANUEL") et est appelée
+    dans les deux branches avec les mêmes garde-fous (pH dans la plage sûre).
+  - Fenêtre de ré-étalonnage automatique nocturne élargie `23:30-00:00` →
+    `22:00-07:00` (`I2C_FL_RECAL_NIGHT_START`/`END`).
+  - Quick App "i2c-fl Dashboard" : ajout de l'état de la pompe (`lblPumpState`,
+    lecture de l'accessoire HC3 `HC3_PUMP_DEVICE_ID`), suppression des unités
+    sur les mesures, et alertes remplacées par 5 lignes de texte simples
+    ("Alerte X : Pas d'alerte" / "Seuil dépassé") au lieu de
+    boutons ON/OFF par alerte (perte du contrôle d'activation individuel
+    depuis le dashboard, toujours possible via les variables globales HC3).
+  - Découverte et sauvegarde en git de 4 Quick Apps HC3 jusqu'ici non suivies
+    et pourtant en production : `deploy/fibaro/prog-pompe.lua` (pilotage
+    réel du planning de la pompe de filtration) et
+    `deploy/fibaro/sondes-tin-tout-ph.lua` (mirroirs Tin/Tout/PH pour
+    historique HC3). Ajout d'un correctif de fiabilité dans "Prog. POMPE" :
+    vérification de `HC3_ALERT_VAR` (watchdog capteur) avant de calculer le
+    créneau nocturne, pour éviter qu'une panne silencieuse de `i2c-fl.service`
+    laisse la pompe tourner indéfiniment sur une mesure Tin obsolète.
+  - Notifications push HC3 natives (`send_hc3_push()`, API
+    `POST /api/notificationCenter`) déclenchées à l'activation et à la levée
+    des 5 alertes (capteur, pH, écart Tin/Tout, dérive de ré-étalonnage), en
+    complément du canal mail (fragile, cf. panne DNS du 01/08) et des
+    variables globales `HC3_*_ALERT_VAR`. Destinataires configurables via
+    `HC3_PUSH_RECIPIENTS` (identifiants utilisateur HC3 séparés par des
+    virgules).
+
 - **2026-07-31** :
   - Seuil de stabilité de Tin (déclencheur du ré-étalonnage auto) piloté
     depuis Fibaro : `HC3_RECAL_STABLE_VAR`, même principe que l'étalonnage
