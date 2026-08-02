@@ -21,7 +21,8 @@ mesure suivant (quasi immediat, cf. I2C_FL_HC3_CONFIG_REFRESH_S).
 --%%name="i2c-fl Dashboard"
 --%%type="com.fibaro.multilevelSensor"
 --%%u:{label="lblSensorsTitle", text="📊 Mesures"}
---%%u:{label="lblSensors", text="💧 pH -- · 🌡️ Tin -- °C · 🌡️ Tout -- °C"}
+--%%u:{label="lblSensors", text="💧 pH -- · 🌡️ Tin -- · 🌡️ Tout --"}
+--%%u:{label="lblPumpState", text="🚰 Pompe : --"}
 --%%u:{label="lblCalTitle", text="🎯 Étalonnage (pH / Tin / Tout)"}
 --%%u:{label="lblCalPh", text="pH : --"}
 --%%u:[{button="btnPhMinus", text="-0.05", onReleased="phMinus"},{button="btnPhPlus", text="+0.05", onReleased="phPlus"}]
@@ -46,12 +47,11 @@ mesure suivant (quasi immediat, cf. I2C_FL_HC3_CONFIG_REFRESH_S).
 --%%u:{label="lblRecalMaxDelta", text="Garde-fou correction max : --"}
 --%%u:[{button="btnRecalMaxDeltaMinus", text="-0.5", onReleased="recalMaxDeltaMinus"},{button="btnRecalMaxDeltaPlus", text="+0.5", onReleased="recalMaxDeltaPlus"}]
 --%%u:{label="lblAlertTitle", text="🚨 Alertes"}
---%%u:{label="lblNoAlerts", text="✅ Aucune alerte active"}
---%%u:[{label="lblAlertCaptorName", text="Panne capteur : --"},{button="btnToggleCaptor", text="--", onReleased="toggleCaptor"}]
---%%u:[{label="lblAlertDeltaName", text="Écart Tin/Tout : --"},{button="btnToggleDelta", text="--", onReleased="toggleDelta"}]
---%%u:[{label="lblAlertPhName", text="pH hors plage : --"},{button="btnTogglePh", text="--", onReleased="togglePh"}]
---%%u:[{label="lblAlertRecalName", text="Dérive recalibrage : --"},{button="btnToggleRecal", text="--", onReleased="toggleRecal"}]
---%%u:{label="lblAlertMailName", text="Emails de synthèse : --"}
+--%%u:{label="lblAlertCaptor", text="Alerte Capteur : --"}
+--%%u:{label="lblAlertDelta", text="Alerte Écart Tin/Tout : --"}
+--%%u:{label="lblAlertPh", text="Alerte pH : --"}
+--%%u:{label="lblAlertRecal", text="Alerte Recalibrage : --"}
+--%%u:{label="lblAlertMail", text="Alerte Emails : --"}
 --%%u:{button="btnRefresh", text="🔄 Rafraîchir", onReleased="refresh"}
 
 -- Noms des variables globales HC3 utilisees par i2c-FL.py (doivent
@@ -77,11 +77,10 @@ local VAR_ALERT_DELTA = "HC3_DELTA_ALERT_VAR"
 local VAR_ALERT_PH = "HC3_PH_ALERT_VAR"
 local VAR_ALERT_RECAL = "HC3_RECAL_ISSUE_VAR"
 local VAR_ALERT_MAIL = "HC3_MAIL_ALERT_VAR"
-local VAR_ENABLE_CAPTOR = "HC3_ALERT_ENABLE_CAPTOR_VAR"
-local VAR_ENABLE_DELTA = "HC3_ALERT_ENABLE_DELTA_VAR"
-local VAR_ENABLE_PH = "HC3_ALERT_ENABLE_PH_VAR"
-local VAR_ENABLE_RECAL = "HC3_ALERT_ENABLE_RECAL_VAR"
 local VAR_ENABLE_RECAL_AUTO = "HC3_RECAL_AUTO_ENABLE_VAR"
+
+-- Doit correspondre a HC3_PUMP_DEVICE_ID (defaut 273) dans /etc/default/i2c-fl.
+local PUMP_DEVICE_ID = 273
 
 local REFRESH_MS = 15000
 
@@ -112,12 +111,6 @@ function QuickApp:onOff(name)
   return "ACTIVE"
 end
 
-function QuickApp:formatTemperature(name)
-  local n = self:readNumber(name, nil)
-  if n then return string.format("%.2f", n) .. " °C" end
-  return "-- °C"
-end
-
 function QuickApp:formatNumber(name)
   local n = self:readNumber(name, nil)
   if n then return string.format("%.2f", n) end
@@ -135,11 +128,22 @@ function QuickApp:enableLabel(name)
   return self:onOff(name) == "ACTIVE" and "✅ Active" or "⛔ Désactivée"
 end
 
+-- "⚙️ Marche"/"💤 Arrêt"/"❓ Inconnu" : etat de la pompe de filtration (device HC3).
+function QuickApp:pumpLabel()
+  local ok, data = pcall(function() return api.get("/devices/" .. PUMP_DEVICE_ID) end)
+  if ok and data and data.properties then
+    if data.properties.value == true then return "⚙️ Marche" end
+    if data.properties.value == false then return "💤 Arrêt" end
+  end
+  return "❓ Inconnu"
+end
+
 function QuickApp:refresh()
   self:updateView("lblSensors", "text",
     "💧 pH " .. self:formatNumber(VAR_SENSOR_PH) ..
-      " · 🌡️ Tin " .. self:formatTemperature(VAR_SENSOR_TIN) ..
-      " · 🌡️ Tout " .. self:formatTemperature(VAR_SENSOR_TOUT))
+      " · 🌡️ Tin " .. self:formatNumber(VAR_SENSOR_TIN) ..
+      " · 🌡️ Tout " .. self:formatNumber(VAR_SENSOR_TOUT))
+  self:updateView("lblPumpState", "text", "🚰 Pompe : " .. self:pumpLabel())
 
   self:updateView("lblCalPh", "text", "pH : " .. string.format("%.3f", self:readNumber(VAR_CAL_PH, 0)))
   self:updateView("lblCalTin", "text", "Tin : " .. string.format("%.3f", self:readNumber(VAR_CAL_TIN, 0)) .. " °C")
@@ -164,29 +168,21 @@ function QuickApp:refresh()
   self:updateView("lblDeltaMax", "text", "Écart max Tin/Tout : " .. string.format("%.2f", self:readNumber(VAR_DELTA_MAX, 5.0)) .. " °C")
   self:updateView("lblRecalMaxDelta", "text", "Garde-fou correction max : " .. string.format("%.2f", self:readNumber(VAR_RECAL_MAX_DELTA, 8.0)) .. " °C")
 
-  -- Liste des alertes : seules les alertes actuellement actives sont affichees
-  -- (label + bouton d'activation le cas echeant) ; sinon, message "aucune alerte".
+  -- Une ligne de texte par alerte (pas de bouton) : "Alerte X : Pas d'alerte" ou le message de probleme.
   local alerts = {
-    { label = "lblAlertCaptorName", button = "btnToggleCaptor", name = "Panne capteur", varAlert = VAR_ALERT_CAPTOR, varEnable = VAR_ENABLE_CAPTOR },
-    { label = "lblAlertDeltaName", button = "btnToggleDelta", name = "Écart Tin/Tout", varAlert = VAR_ALERT_DELTA, varEnable = VAR_ENABLE_DELTA },
-    { label = "lblAlertPhName", button = "btnTogglePh", name = "pH hors plage", varAlert = VAR_ALERT_PH, varEnable = VAR_ENABLE_PH },
-    { label = "lblAlertRecalName", button = "btnToggleRecal", name = "Dérive recalibrage", varAlert = VAR_ALERT_RECAL, varEnable = VAR_ENABLE_RECAL },
-    { label = "lblAlertMailName", name = "Emails de synthèse", varAlert = VAR_ALERT_MAIL },
+    { label = "lblAlertCaptor", name = "Capteur", varAlert = VAR_ALERT_CAPTOR, problem = "🚨 Panne détectée" },
+    { label = "lblAlertDelta", name = "Écart Tin/Tout", varAlert = VAR_ALERT_DELTA, problem = "🚨 Seuil dépassé" },
+    { label = "lblAlertPh", name = "pH", varAlert = VAR_ALERT_PH, problem = "🚨 Seuil dépassé" },
+    { label = "lblAlertRecal", name = "Recalibrage", varAlert = VAR_ALERT_RECAL, problem = "🚨 Dérive détectée" },
+    { label = "lblAlertMail", name = "Emails", varAlert = VAR_ALERT_MAIL, problem = "🚨 Échec d'envoi" },
   }
 
-  local activeCount = 0
   for _, a in ipairs(alerts) do
     -- Comparaison numerique (pas de string "1" exact) : robuste au format "1.00" envoye par i2c-FL.py.
     local isActive = self:readNumber(a.varAlert, 0) == 1
-    if isActive then activeCount = activeCount + 1 end
-    self:updateView(a.label, "text", a.name .. " : 🚨 EN ALERTE")
-    self:updateView(a.label, "visible", isActive)
-    if a.button then
-      self:updateView(a.button, "text", self:enableLabel(a.varEnable))
-      self:updateView(a.button, "visible", isActive)
-    end
+    local status = isActive and a.problem or "✅ Pas d'alerte"
+    self:updateView(a.label, "text", "Alerte " .. a.name .. " : " .. status)
   end
-  self:updateView("lblNoAlerts", "visible", activeCount == 0)
 
   fibaro.setTimeout(REFRESH_MS, function() self:refresh() end)
 end
@@ -201,10 +197,6 @@ function QuickApp:triggerRecal()
   self:refresh()
 end
 
-function QuickApp:toggleCaptor() self:toggleEnable(VAR_ENABLE_CAPTOR) end
-function QuickApp:toggleDelta() self:toggleEnable(VAR_ENABLE_DELTA) end
-function QuickApp:togglePh() self:toggleEnable(VAR_ENABLE_PH) end
-function QuickApp:toggleRecal() self:toggleEnable(VAR_ENABLE_RECAL) end
 function QuickApp:toggleRecalAuto() self:toggleEnable(VAR_ENABLE_RECAL_AUTO) end
 
 function QuickApp:phMinus() self:writeVar(VAR_CAL_PH, string.format("%.4f", self:readNumber(VAR_CAL_PH, 0) - 0.05)); self:refresh() end

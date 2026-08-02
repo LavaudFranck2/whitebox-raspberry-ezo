@@ -57,10 +57,11 @@ Variables d'environnement (via /etc/default/i2c-fl en systemd)
   I2C_FL_RECAL_PH_TARGET plus bas) peut avoir lieu (optionnels ; defauts:
   01:00 / 05:00).
 - I2C_FL_RECAL_PH_TARGET : valeur cible (defaut: 7.2) sur laquelle le pH est
-  recale lors du re-etalonnage AUTOMATIQUE nocturne (contrairement a Tout,
-  qui est recale sur Tin, le pH n'a pas de sonde de reference : on force
-  l'offset pour que la lecture calibree corresponde a cette cible). Ignore
-  si la lecture pH courante est hors de la plage sure (I2C_FL_PH_MIN/MAX).
+  recale lors d'un re-etalonnage (AUTO nocturne ou MANUEL, contrairement a
+  Tout qui est recale sur Tin, le pH n'a pas de sonde de reference : on
+  force l'offset pour que la lecture calibree corresponde a cette cible).
+  Ignore si la lecture pH courante est hors de la plage sure
+  (I2C_FL_PH_MIN/MAX).
 - HC3_RECAL_PH_TARGET_VAR : nom d'une variable globale HC3 numerique, source
   de verite de I2C_FL_RECAL_PH_TARGET si presente (meme principe que
   HC3_RECAL_STABLE_VAR : modifiable depuis Fibaro, relue toutes les
@@ -79,9 +80,9 @@ Variables d'environnement (via /etc/default/i2c-fl en systemd)
 - HC3_RECAL_MAX_DELTA_VAR : nom d'une variable globale HC3 numerique, source
   de verite de I2C_FL_RECAL_MAX_DELTA_C si presente. Optionnel.
 - HC3_MANUAL_RECAL_VAR : nom d'une variable globale HC3 (bouton/scene Fibaro)
-  qui, mise a 1, declenche un re-etalonnage manuel immediat de Tout (remise
-  a 0 automatique apres traitement). Optionnel ; si absent, le re-etalonnage
-  manuel est desactive.
+  qui, mise a 1, declenche un re-etalonnage manuel immediat de Tout et, si la
+  lecture pH est dans la plage sure, du pH (remise a 0 automatique apres
+  traitement). Optionnel ; si absent, le re-etalonnage manuel est desactive.
 - HC3_RECAL_AUTO_ENABLE_VAR : nom d'une variable globale HC3 (booleenne,
   '1'/'0') permettant de desactiver a chaud le re-etalonnage AUTOMATIQUE
   nocturne de Tout (le re-etalonnage MANUEL via HC3_MANUAL_RECAL_VAR reste
@@ -136,13 +137,14 @@ L'offset resultant est persiste dans /root/i2c-FL-calibration.json (survit
 aux redemarrages) et chaque evenement est trace dans /root/OutputTinTout.txt
 (lignes "REETALONNAGE_AUTO"/"REETALONNAGE_MANUEL").
 
-Re-etalonnage du pH (cible fixe, uniquement lors du re-etalonnage AUTO)
+Re-etalonnage du pH (cible fixe, AUTO ou MANUEL)
 ------------------------------------------------------------------------
-Le pH n'a pas de sonde de reference comme Tin/Tout : lors du meme evenement
-de re-etalonnage automatique nocturne, si la lecture pH courante est dans
-la plage sure, son offset est ajuste pour que la valeur calibree corresponde
-a I2C_FL_RECAL_PH_TARGET (defaut 7.2). Trace dans /root/OutputTinTout.txt
-(ligne "REETALONNAGE_AUTO_PH"). Ne s'applique jamais au re-etalonnage manuel.
+Le pH n'a pas de sonde de reference comme Tin/Tout : lors de chaque
+evenement de re-etalonnage (AUTO nocturne ou MANUEL), si la lecture pH
+courante est dans la plage sure, son offset est ajuste pour que la valeur
+calibree corresponde a I2C_FL_RECAL_PH_TARGET (defaut 7.2). Trace dans
+/root/OutputTinTout.txt (ligne "REETALONNAGE_AUTO_PH" ou
+"REETALONNAGE_MANUEL_PH").
 
 Note
 ----
@@ -862,16 +864,18 @@ def _perform_ph_recalibration(
     ph_calibree: float,
     ph_target: float,
     heure_actuelle: str,
+    reason: str = "AUTO",
 ) -> bool:
     # Recale le pH sur une cible fixe (pas de sonde de reference disponible,
-    # contrairement a Tout qui est recale sur Tin). Uniquement en mode AUTO,
-    # appele depuis le meme evenement de re-etalonnage nocturne que Tout.
+    # contrairement a Tout qui est recale sur Tin). Appele depuis le meme
+    # evenement de re-etalonnage (AUTO nocturne ou MANUEL) que Tout.
     ancien = etalonnage[0]
     correction = ph_target - ph_calibree
     nouveau = ancien + correction
     etalonnage[0] = nouveau
     logger.warning(
-        "RE-ETALONNAGE AUTO de pH: offset %.3f -> %.3f (correction %+.2f, cible=%.2f pH_avant=%.2f)",
+        "RE-ETALONNAGE %s de pH: offset %.3f -> %.3f (correction %+.2f, cible=%.2f pH_avant=%.2f)",
+        reason,
         ancien,
         nouveau,
         correction,
@@ -879,8 +883,8 @@ def _perform_ph_recalibration(
         ph_calibree,
     )
     measure_logger.info(
-        "%s REETALONNAGE_AUTO_PH: %.3f -> %.3f (cible=%.2f pH_avant=%.2f correction=%+.2f)"
-        % (heure_actuelle, ancien, nouveau, ph_target, ph_calibree, correction)
+        "%s REETALONNAGE_%s_PH: %.3f -> %.3f (cible=%.2f pH_avant=%.2f correction=%+.2f)"
+        % (heure_actuelle, reason, ancien, nouveau, ph_target, ph_calibree, correction)
     )
     _save_calibration_values(etalonnage)
     return True
@@ -1590,6 +1594,12 @@ def main():
                             set_hc3_variable(recal_type_var, "MANUEL")
                         if cal_var_names.get(2):
                             set_hc3_variable(cal_var_names[2], "%.4f" % etalonnage[2])
+                        # Recale aussi le pH sur sa cible fixe (pas de sonde de
+                        # reference pour le pH).
+                        if a is not None and ph_min <= a <= ph_max:
+                            _perform_ph_recalibration(etalonnage, a, ph_target, heure_actuelle, reason="MANUEL")
+                            if cal_var_names.get(0):
+                                set_hc3_variable(cal_var_names[0], "%.4f" % etalonnage[0])
                 elif (
                     recal_auto_enabled
                     and b is not None
@@ -1619,7 +1629,7 @@ def main():
                         # Recale aussi le pH sur sa cible fixe, lors du meme
                         # evenement nocturne (pas de sonde de reference pour le pH).
                         if a is not None and ph_min <= a <= ph_max:
-                            _perform_ph_recalibration(etalonnage, a, ph_target, heure_actuelle)
+                            _perform_ph_recalibration(etalonnage, a, ph_target, heure_actuelle, reason="AUTO")
                             if cal_var_names.get(0):
                                 set_hc3_variable(cal_var_names[0], "%.4f" % etalonnage[0])
                         if notable_streak is not None and alert_enabled["recal"]:
