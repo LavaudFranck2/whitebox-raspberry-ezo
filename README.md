@@ -176,6 +176,25 @@ sondes et l'envoi HC3 (mocké).
 
 ## Journal des évolutions
 
+- **2026-08-05** :
+  - **Bug critique corrigé : le ré-étalonnage AUTO nocturne ne s'était
+    jamais déclenché** depuis sa création. La purge de l'historique Tin
+    supprimait tout échantillon plus vieux que `now − I2C_FL_RECAL_STABLE_MIN`,
+    si bien que l'historique restant couvrait toujours *strictement moins*
+    que la fenêtre exigée par `_is_tin_stable()` (≥ 15 min) : le critère de
+    stabilité était mathématiquement impossible à satisfaire. Correctif : la
+    purge conserve désormais un échantillon au-delà de la fenêtre. Vérifié
+    par simulation (couverture ≥ 15 min, stable=True) + tests unitaires.
+    Diagnostic de la nuit du 4 au 5 : Tin stable à 0,016 °C/15 min (seuil
+    0,25 °C), pompe à l'arrêt sur 22:00-22:45 et 23:30-00:00, auto activé —
+    seuls le bug bloquait ; aucune trace `REETALONNAGE_AUTO` dans les logs
+    ni d'entrée AUTO dans `i2c-FL-calibration.json` (que des MANUEL).
+  - Panne emails de synthèse résolue (hors dépôt) : le changement du mot de
+    passe Apple ID a révoqué le mot de passe d'application iCloud utilisé
+    par msmtp (`535 5.7.8 authentication failed` depuis 03:15). Nouveau mot
+    de passe d'app installé dans `/root/.config/msmtp/icloud_pass`, rapport
+    partiel renvoyé aux destinataires, `HC3_MAIL_ALERT_VAR` remise à 0.
+
 - **2026-08-02** :
   - Ré-étalonnage MANUEL du pH corrigé : il ne recalait auparavant que Tout,
     pas le pH (seul l'AUTO nocturne le faisait). `_perform_ph_recalibration()`
