@@ -1641,7 +1641,10 @@ def main():
                 if water_temp is not None:
                     tin_history.append((cycle_start, water_temp))
                 cutoff = cycle_start - (recal_stable_min * 60.0)
-                while tin_history and tin_history[0][0] < cutoff:
+                # Garde un echantillon au-dela de la fenetre : sinon l'historique
+                # couvre toujours < recal_stable_min et _is_tin_stable ne peut
+                # jamais etre vrai.
+                while len(tin_history) > 1 and tin_history[1][0] < cutoff:
                     tin_history.popleft()
 
                 manual_requested = bool(manual_recal_var) and _read_hc3_bool(manual_recal_var)
