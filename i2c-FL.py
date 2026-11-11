@@ -1174,7 +1174,7 @@ def _build_probe_diags(values_by_compteur, readings, valid_counts, samples, prob
         entry = readings.get(compteur)
         raw = (entry[1] if entry else "").replace("\x00", "").strip()
         diag = (
-            f"{probe_names[compteur]}: "
+            f"sonde {probe_names[compteur]} en defaut: "
             f"{valid_counts.get(compteur, 0)}/{samples} lectures valides"
         )
         if "-1023" in raw:
