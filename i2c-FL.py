@@ -14,7 +14,11 @@ Cadences
 
 Fichiers
 --------
-- /root/OutputTinTout.txt : mesures (une ligne toutes les X minutes)
+- /root/OutputTinTout.txt : mesures (une ligne toutes les X minutes).
+  Format: "AAAA-MM-JJ HH:MM:SS pH Tin Tout delta". Si une sonde est en panne,
+  sa valeur est remplacee par "N/A" et la ligne se termine par
+  "MESURE_INCOMPLETE [diagnostic par sonde en panne]" : les mesures des
+  sondes encore valides restent ainsi exploitables.
 - /root/i2c-FL.log : logs applicatifs (rotation)
 
 Variables d'environnement (via /etc/default/i2c-fl en systemd)
@@ -77,6 +81,17 @@ Variables d'environnement (via /etc/default/i2c-fl en systemd)
   re-etalonnage AUTOMATIQUE peut appliquer a Tout ; au-dela, refuse et logue
   une erreur au lieu de masquer une sonde potentiellement en panne
   (optionnel ; defaut: 8.0). Ne s'applique pas au re-etalonnage manuel.
+- I2C_FL_RECAL_MAX_ABS_OFFSET_C : garde-fou, offset ABSOLU maximal (degres C)
+  que l'offset de Tout peut atteindre apres un re-etalonnage AUTOMATIQUE ;
+  au-dela, refuse et logue une erreur (une sonde saine n'a jamais besoin d'un
+  offset aussi grand : des corrections quotidiennes "raisonnables" peuvent
+  sinon s'accumuler et masquer une sonde en panne pendant des jours).
+  Ne s'applique pas au re-etalonnage manuel (optionnel ; defaut: 6.0).
+- I2C_FL_RECAL_PH_MAX_ABS_OFFSET : meme garde-fou pour le pH : offset ABSOLU
+  maximal que l'offset du pH peut atteindre apres un re-etalonnage
+  AUTOMATIQUE (une electrode pH saine a un offset de l'ordre de +/-1) ;
+  au-dela, refuse et logue une erreur. Ne s'applique pas au re-etalonnage
+  manuel (optionnel ; defaut: 2.0).
 - HC3_RECAL_MAX_DELTA_VAR : nom d'une variable globale HC3 numerique, source
   de verite de I2C_FL_RECAL_MAX_DELTA_C si presente. Optionnel.
 - HC3_MANUAL_RECAL_VAR : nom d'une variable globale HC3 (bouton/scene Fibaro)
@@ -118,8 +133,14 @@ Variables d'environnement (via /etc/default/i2c-fl en systemd)
   (comportement historique). Relues toutes les I2C_FL_HC3_CONFIG_REFRESH_S.
 - I2C_FL_HC3_CONFIG_REFRESH_S : periode (secondes) a laquelle les variables
   HC3 de calibration et d'activation d'alertes ci-dessus sont relues
-  (optionnel ; defaut: 10, aligne sur le cycle de mesure pour repercuter
-  une modification faite dans Fibaro des le cycle suivant, sans redemarrage).
+  (optionnel ; defaut: 60 — compromis entre reactivite d'une modification
+  faite dans Fibaro et volume de requetes vers la HC3).
+- HC3_STATUS_VAR : nom d'une variable globale HC3 (creee automatiquement si
+  absente) publiant l'etat de sante du systeme : "OK" ou "PANNE <diagnostic
+  par sonde>", prefixe par l'horodatage de la derniere verification. Mise a
+  jour a chaque changement d'etat et au minimum toutes les
+  I2C_FL_FILE_INTERVAL_S secondes (heartbeat de fraicheur : permet de voir
+  depuis Fibaro qu'une valeur sensorPH/Tin/Tout est figee). Optionnelle.
 - HC3_PUSH_RECIPIENTS : liste d'identifiants utilisateur HC3 (separes par des
   virgules) recevant une notification push native (centre de notifications
   Fibaro, relayee vers l'application mobile) a chaque activation/levee d'une
@@ -377,7 +398,7 @@ def send_HC3(variable_id, nouvelle_valeur, offset):
     # Données de la requête avec la nouvelle valeur de la variable globale
     valeur = _extract_float(str(nouvelle_valeur))
     if valeur is None:
-        print(f"Erreur: valeur non numerique pour {variable_id}: {nouvelle_valeur!r}")
+        logger.warning("Valeur non numerique pour %s: %r", variable_id, nouvelle_valeur)
         return HC3Result("ECHEC", None)
 
     nouvelle_valeur2 = float(valeur) + offset
@@ -395,7 +416,6 @@ def send_HC3(variable_id, nouvelle_valeur, offset):
         missing.append("HC3_PASSWORD")
     if missing:
         msg = f"Configuration HC3 manquante: {', '.join(missing)} (voir /etc/default/i2c-fl)"
-        print(msg)
         for name in missing:
             if name not in _missing_env_logged:
                 logger.error("%s", msg)
@@ -415,7 +435,6 @@ def send_HC3(variable_id, nouvelle_valeur, offset):
                 timeout=(3.0, 5.0),
             )
         except requests.RequestException as exc:
-            print(f"Erreur reseau HC3 ({variable_id}) tentative {attempt}/{attempts}: {exc}")
             logger.warning(
                 "Erreur reseau HC3 (%s) tentative %d/%d: %s",
                 variable_id,
@@ -433,7 +452,6 @@ def send_HC3(variable_id, nouvelle_valeur, offset):
             # print("La variable globale a été mise à jour avec succès.")
             return HC3Result("OK", nouvelle_valeur2)
 
-        print("Erreur lors de la mise à jour de la variable globale:", response.text)
         logger.warning(
             "HC3 status=%s variable=%s tentative=%d/%d body=%s",
             response.status_code,
@@ -595,6 +613,29 @@ def set_hc3_variable(variable_id: str, value: str) -> bool:
 
     if response.status_code == 200:
         return True
+    if response.status_code == 404:
+        # La variable globale n'existe pas encore sur la HC3 : creation a la
+        # volee (evite une etape manuelle cote Fibaro pour chaque variable).
+        try:
+            create = _HC3_SESSION.post(
+                f"http://{adresse_ip}/api/globalVariables",
+                auth=(username, password),
+                json={"name": variable_id, "value": str(value)},
+                timeout=(3.0, 5.0),
+            )
+        except requests.RequestException as exc:
+            logger.warning("Erreur reseau HC3 (creation %s): %s", variable_id, exc)
+            return False
+        if create.status_code in (200, 201):
+            logger.info("Variable globale HC3 %s creee", variable_id)
+            return True
+        logger.warning(
+            "Creation variable HC3 %s: status=%s body=%s",
+            variable_id,
+            create.status_code,
+            (create.text or "")[:500],
+        )
+        return False
     logger.warning(
         "Ecriture variable HC3 %s: status=%s body=%s",
         variable_id,
@@ -861,6 +902,7 @@ def _perform_recalibration(
     heure_actuelle: str,
     notable_c: float = 2.0,
     pump_on: Optional[bool] = None,
+    max_abs_offset_c: Optional[float] = None,
 ) -> Tuple[bool, Optional[int]]:
     # Recale Tout sur Tin (Tin reste la reference, jamais modifie ici).
     # enforce_max=True (mode auto) : refuse une correction demesuree (garde-fou
@@ -881,6 +923,34 @@ def _perform_recalibration(
             max_delta_c,
             tin_calibree,
             tout_calibree,
+        )
+        send_hc3_push(
+            "Re-etalonnage refuse i2c-fl",
+            f"Correction de {correction:.2f} C sur Tout refusee (seuil {max_delta_c:.2f} C, "
+            f"Tin={tin_calibree:.2f} Tout={tout_calibree:.2f}) : verifier la sonde Tout.",
+        )
+        return False, None
+
+    # Garde-fou sur l'offset ABSOLU resultant (mode auto uniquement) : des
+    # corrections quotidiennes individuellement "raisonnables" peuvent
+    # s'accumuler en un offset absurde et masquer une sonde en panne pendant
+    # des jours. Une sonde saine n'a jamais besoin d'un offset aussi grand.
+    if enforce_max and max_abs_offset_c is not None and abs(nouveau) > max_abs_offset_c:
+        logger.error(
+            "Re-etalonnage %s refuse: offset resultant %.2f C depasse le plafond absolu %.2f C "
+            "(Tin=%.2f Tout=%.2f). Sonde Tout probablement en panne : verifier/remplacer la "
+            "sonde puis re-etalonner MANUELLEMENT.",
+            reason,
+            nouveau,
+            max_abs_offset_c,
+            tin_calibree,
+            tout_calibree,
+        )
+        send_hc3_push(
+            "Re-etalonnage refuse i2c-fl",
+            f"Offset Tout resultant de {nouveau:.2f} C au-dela du plafond absolu "
+            f"{max_abs_offset_c:.2f} C : sonde Tout probablement en panne, verifier/remplacer "
+            f"puis re-etalonner manuellement.",
         )
         return False, None
 
@@ -919,6 +989,7 @@ def _perform_ph_recalibration(
     ph_target: float,
     heure_actuelle: str,
     reason: str = "AUTO",
+    max_abs_offset: Optional[float] = None,
 ) -> bool:
     # Recale le pH sur une cible fixe (pas de sonde de reference disponible,
     # contrairement a Tout qui est recale sur Tin). Appele depuis le meme
@@ -926,6 +997,27 @@ def _perform_ph_recalibration(
     ancien = etalonnage[0]
     correction = ph_target - ph_calibree
     nouveau = ancien + correction
+    # Garde-fou sur l'offset ABSOLU resultant (mode auto uniquement) : une
+    # electrode pH saine a un offset de l'ordre de +/-1 ; au-dela, le recalage
+    # masquerait une electrode usee/seche/HS au lieu de corriger une derive.
+    if reason == "AUTO" and max_abs_offset is not None and abs(nouveau) > max_abs_offset:
+        logger.error(
+            "Re-etalonnage %s du pH refuse: offset resultant %.3f depasse le plafond absolu "
+            "%.2f (cible=%.2f pH_avant=%.2f). Electrode pH probablement usee/HS : verifier "
+            "la sonde puis re-etalonner MANUELLEMENT.",
+            reason,
+            nouveau,
+            max_abs_offset,
+            ph_target,
+            ph_calibree,
+        )
+        send_hc3_push(
+            "Re-etalonnage pH refuse i2c-fl",
+            f"Offset pH resultant de {nouveau:.2f} au-dela du plafond absolu "
+            f"{max_abs_offset:.2f} : electrode pH probablement usee/HS, verifier "
+            f"puis re-etalonner manuellement.",
+        )
+        return False
     etalonnage[0] = nouveau
     logger.warning(
         "RE-ETALONNAGE %s de pH: offset %.3f -> %.3f (correction %+.2f, cible=%.2f pH_avant=%.2f)",
@@ -1068,6 +1160,31 @@ def _check_delta_alert(pump_on, b, c, alert_enabled, state, fail_alert, delta_ma
             send_hc3_push("Alerte ecart Tin/Tout i2c-fl", "Pompe arretee: alerte ecart Tin/Tout levee.")
         state["streak"] = 0
         state["active"] = False
+
+
+def _build_probe_diags(values_by_compteur, readings, valid_counts, samples, probe_names) -> list:
+    # Construit un diagnostic lisible par sonde en panne (aucune valeur agregee
+    # ce cycle) : nb d'echantillons valides + cause probable d'apres la
+    # derniere lecture brute. Partage entre le fichier de mesures et la
+    # variable d'etat HC3 (HC3_STATUS_VAR).
+    diags = []
+    for compteur, valeur in values_by_compteur:
+        if valeur is not None:
+            continue
+        entry = readings.get(compteur)
+        raw = (entry[1] if entry else "").replace("\x00", "").strip()
+        diag = (
+            f"{probe_names[compteur]}: "
+            f"{valid_counts.get(compteur, 0)}/{samples} lectures valides"
+        )
+        if "-1023" in raw:
+            diag += " (-1023 = circuit ouvert, sonde debranchee/HS)"
+        elif raw:
+            diag += f" (derniere lecture brute: {raw})"
+        else:
+            diag += " (aucune reponse du module)"
+        diags.append(diag)
+    return diags
 
 
 def main():
@@ -1213,6 +1330,17 @@ def main():
     # Variable globale HC3 optionnelle : source de verite du garde-fou ci-dessus.
     recal_max_delta_var = os.getenv("HC3_RECAL_MAX_DELTA_VAR")
     recal_max_delta_c = _init_hc3_float_param(recal_max_delta_c, recal_max_delta_var)
+    # Plafond d'offset ABSOLU apres re-etalonnage AUTO (Tout puis pH) : evite
+    # qu'une accumulation de corrections quotidiennes "raisonnables" ne masque
+    # une sonde en panne pendant des jours (cf. _perform_recalibration).
+    try:
+        recal_max_abs_offset_c = float(os.getenv("I2C_FL_RECAL_MAX_ABS_OFFSET_C", "6"))
+    except ValueError:
+        recal_max_abs_offset_c = 6.0
+    try:
+        recal_ph_max_abs_offset = float(os.getenv("I2C_FL_RECAL_PH_MAX_ABS_OFFSET", "2"))
+    except ValueError:
+        recal_ph_max_abs_offset = 2.0
     # Variable globale HC3 optionnelle : mise a 1 par l'utilisateur (bouton/
     # scene Fibaro) pour declencher un re-etalonnage manuel immediat.
     manual_recal_var = os.getenv("HC3_MANUAL_RECAL_VAR")
@@ -1276,10 +1404,13 @@ def main():
     # de Tout (le re-etalonnage MANUEL via HC3_MANUAL_RECAL_VAR reste toujours
     # possible). Absente ou a 1 => auto active (comportement historique).
     recal_auto_enable_var = os.getenv("HC3_RECAL_AUTO_ENABLE_VAR")
+    # Variable HC3 optionnelle d'etat de sante (fraicheur + diagnostic),
+    # creee automatiquement sur la HC3 si absente.
+    status_var = os.getenv("HC3_STATUS_VAR")
     try:
-        hc3_config_refresh_s = float(os.getenv("I2C_FL_HC3_CONFIG_REFRESH_S", "10"))
+        hc3_config_refresh_s = float(os.getenv("I2C_FL_HC3_CONFIG_REFRESH_S", "60"))
     except ValueError:
-        hc3_config_refresh_s = 10.0
+        hc3_config_refresh_s = 60.0
 
     # Seuils de sensibilite (dead-band) : n'envoie une mesure a la HC3 que si
     # elle a varie d'au moins ce delta depuis le dernier envoi effectivement
@@ -1329,8 +1460,9 @@ def main():
         hc3_config_refresh_s,
     )
     if poll_interval_s < ezo_wait_s:
-        print(
-            "Polling time is shorter than timeout, setting polling time to %0.2f" % ezo_wait_s
+        logger.info(
+            "Intervalle de polling plus court que le temps de conversion EZO, ajuste a %0.2fs",
+            ezo_wait_s,
         )
         poll_interval_s = ezo_wait_s
 
@@ -1369,6 +1501,10 @@ def main():
     # desactive a chaud depuis HC3 (le MANUEL reste toujours disponible).
     recal_auto_enabled = True
     last_hc3_config_refresh_ts = 0.0
+    # Etat de sante publie sur HC3_STATUS_VAR : dernier texte envoye (hors
+    # horodatage) et date du dernier envoi (heartbeat toutes les file_interval_s).
+    last_status_core = None
+    last_status_sent_ts = 0.0
 
     # Publie (une fois, au demarrage) la fenetre horaire de re-etalonnage
     # automatique configuree, pour affichage/suivi cote Fibaro.
@@ -1382,7 +1518,6 @@ def main():
 
     try:
         while not _stop_requested:
-            print("-------press ctrl-c to stop the polling")
             try:
                 cycle_start = time.time()
                 # Ping watchdog systemd : preuve que la boucle tourne (evite un
@@ -1567,10 +1702,7 @@ def main():
                 c = None
                 for compteur in sorted(readings):
                     ID_Sonde, ChaineLue, ok, raw, value = readings[compteur]
-                    print("\n")
-                    print(raw, "\n\t-----> Voici la mesure de la sonde '%s'" % ID_Sonde)
                     if not ok or value is None:
-                        print("\t-----> Lecture invalide, envoi HC3 ignore")
                         logger.warning(
                             "Lecture invalide compteur=%s sonde=%s raw=%r",
                             compteur,
@@ -1579,7 +1711,6 @@ def main():
                         )
                         continue
 
-                    print("\t-----> Valeur: %s" % value)
                     calibree = value + etalonnage[compteur - 1]
 
                     if compteur == 1:
@@ -1592,17 +1723,12 @@ def main():
                         var_name, label = None, None
 
                     if var_name is None:
-                        print("\t-----> Sonde trouvee non referencee '%s' !?!" % ID_Sonde)
+                        logger.warning("Sonde trouvee non referencee: %s", ID_Sonde)
                         continue
 
                     if _should_send_to_hc3(calibree, last_sent_value[compteur], send_deltas[compteur]):
-                        print("\t-----> Transmission de la mesure de la %s a la FIBARO HC3" % label)
                         resp = send_HC3(var_name, str(value), etalonnage[compteur - 1])
                         last_hc3.append((var_name, resp.status, resp.value))
-                        if resp.value is not None:
-                            print("\t-----> Etat du transfert de %f : %s" % (resp.value, resp.status))
-                        else:
-                            print("\t-----> Etat du transfert: %s" % resp.status)
                         if resp.status == "OK":
                             last_sent_value[compteur] = resp.value if resp.value is not None else calibree
                         else:
@@ -1611,10 +1737,6 @@ def main():
                             pending_hc3_sends.append((var_name, str(value), etalonnage[compteur - 1]))
                         valeur_locale = resp.value if resp.value is not None else calibree
                     else:
-                        print(
-                            "\t-----> Variation < %.2f depuis le dernier envoi (%.3f), envoi HC3 ignore"
-                            % (send_deltas[compteur], calibree)
-                        )
                         valeur_locale = calibree
 
                     if compteur == 1:
@@ -1695,6 +1817,7 @@ def main():
                         heure_actuelle=heure_actuelle,
                         notable_c=recal_notable_c,
                         pump_on=pump_on,
+                        max_abs_offset_c=recal_max_abs_offset_c,
                     )
                     if applied:
                         last_auto_recal_date = now_dt.date().isoformat()
@@ -1705,8 +1828,14 @@ def main():
                         # Recale aussi le pH sur sa cible fixe, lors du meme
                         # evenement nocturne (pas de sonde de reference pour le pH).
                         if a is not None and ph_min <= a <= ph_max:
-                            _perform_ph_recalibration(etalonnage, a, ph_target, heure_actuelle, reason="AUTO")
-                            if cal_var_names.get(0):
+                            if _perform_ph_recalibration(
+                                etalonnage,
+                                a,
+                                ph_target,
+                                heure_actuelle,
+                                reason="AUTO",
+                                max_abs_offset=recal_ph_max_abs_offset,
+                            ) and cal_var_names.get(0):
                                 set_hc3_variable(cal_var_names[0], "%.4f" % etalonnage[0])
                         if notable_streak is not None and alert_enabled["recal"]:
                             if (
@@ -1743,8 +1872,24 @@ def main():
                                     "Corrections de calibrage Tout revenues a une amplitude normale.",
                                 )
 
-                # Ecrit dans le fichier uniquement toutes les X secondes
+                # --- Etat de sante publie sur HC3 (fraicheur + diagnostic) ---
+                # Mis a jour a chaque changement d'etat et au minimum toutes les
+                # file_interval_s secondes (heartbeat : montre cote Fibaro que
+                # le systeme est vivant et si une valeur sensor* est figee).
+                diags = _build_probe_diags(
+                    ((1, a), (2, b), (3, c)), readings, valid_counts, samples, probe_names
+                )
+                status_core = "OK" if not diags else "PANNE " + "; ".join(diags)
                 now_ts = time.time()
+                if status_var and (
+                    status_core != last_status_core
+                    or (now_ts - last_status_sent_ts) >= file_interval_s
+                ):
+                    if set_hc3_variable(status_var, f"{heure_actuelle} {status_core}"):
+                        last_status_core = status_core
+                        last_status_sent_ts = now_ts
+
+                # Ecrit dans le fichier uniquement toutes les X secondes
                 should_write_file = (
                     last_file_write_ts == 0.0
                     or (now_ts - last_file_write_ts) >= file_interval_s
@@ -1755,7 +1900,17 @@ def main():
                         contenu = f"{a:.2f} {b:.2f} {c:.2f} {delta:.2f}"
                         line = f"{heure_actuelle} {contenu} "
                     else:
-                        line = f"{heure_actuelle} MESURE_INCOMPLETE"
+                        # Mesure incomplete : conserve quand meme les valeurs des
+                        # sondes valides ("N/A" pour les manquantes) et ajoute le
+                        # diagnostic par sonde en panne pour faciliter le depannage.
+                        def _fmt(v: Optional[float]) -> str:
+                            return f"{v:.2f}" if v is not None else "N/A"
+
+                        delta_txt = f"{(c - b):.2f}" if (b is not None and c is not None) else "N/A"
+                        line = (
+                            f"{heure_actuelle} {_fmt(a)} {_fmt(b)} {_fmt(c)} {delta_txt} "
+                            f"MESURE_INCOMPLETE [{'; '.join(diags)}]"
+                        )
 
                     # Ecriture via un logger rotatif : borne la taille du fichier
                     # et ne casse pas la boucle en cas de probleme disque
