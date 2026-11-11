@@ -176,6 +176,39 @@ sondes et l'envoi HC3 (mocké).
 
 ## Journal des évolutions
 
+- **2026-11-11** :
+  - **Panne matérielle sonde Tout (RTD 102) diagnostiquée** : lectures -1023
+    (circuit ouvert = sonde PT1000 débranchée/HS) après plusieurs jours de
+    valeurs erratiques (1089/394/377 °C). Le ré-étalonnage AUTO nocturne
+    masquait la dérive depuis le 02/11 : l'offset de Tout est monté jusqu'à
+    16,8 °C sans alerte (chaque correction individuelle restait sous les
+    garde-fous existants). L'électrode pH est également suspecte (brut 12,2,
+    offset accumulé -6,5). Sonde Tout à rebrancher/remplacer puis
+    ré-étalonnage MANUEL.
+  - **Nouveaux garde-fous anti-masquage** : plafond d'offset ABSOLU après un
+    ré-étalonnage AUTO (`I2C_FL_RECAL_MAX_ABS_OFFSET_C`, défaut 6 °C pour
+    Tout ; `I2C_FL_RECAL_PH_MAX_ABS_OFFSET`, défaut ±2 pour le pH) : au-delà,
+    recalage refusé + log ERROR + notification push mobile. Push également
+    ajouté au refus existant sur la correction max (8 °C). Le MANUEL reste
+    libre.
+  - **Fichier de mesures enrichi** : une ligne incomplète conserve désormais
+    les valeurs des sondes valides (`N/A` pour les manquantes) et se termine
+    par `MESURE_INCOMPLETE [diagnostic par sonde]` (échantillons valides +
+    cause probable : -1023 circuit ouvert / dernière lecture brute / module
+    muet) au lieu d'un `MESURE_INCOMPLETE` sec qui perdait tout.
+  - **Nouvelle variable `HC3_STATUS_VAR`** (créée automatiquement sur la HC3,
+    comme désormais toute variable écrite via `set_hc3_variable`) : état de
+    santé horodaté "OK" / "PANNE <diagnostic>", mis à jour à chaque
+    changement et en heartbeat toutes les `I2C_FL_FILE_INTERVAL_S` secondes
+    (permet de voir depuis Fibaro qu'une valeur sensor* est figée).
+  - Polling de la config HC3 réduit de 10 s à 60 s (~90 % de requêtes en
+    moins vers la HC3) ; suppression des `print()` de la boucle (doublons du
+    logger dans le journal systemd).
+  - (hors dépôt) SSH inaccessible résolu : `ssh.socket` (activation socket,
+    limite de démarrages saturée par les bots) désactivé au profit de
+    `ssh.service` autonome ; base fail2ban corrompue reconstruite, IP du Mac
+    en liste blanche (`/etc/fail2ban/jail.d/ignoreip.local`).
+
 - **2026-08-05** :
   - **Bug critique corrigé : le ré-étalonnage AUTO nocturne ne s'était
     jamais déclenché** depuis sa création. La purge de l'historique Tin
