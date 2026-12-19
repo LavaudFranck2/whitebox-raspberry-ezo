@@ -91,6 +91,16 @@ systemd.
     (> `I2C_FL_RECAL_NOTABLE_C`), une alerte dédiée est journalisée (indice
     d'un problème matériel — sonde déplacée/hors de l'eau — plutôt qu'une
     dérive normale) et optionnellement poussée vers `HC3_RECAL_ISSUE_VAR`.
+  - **Alerte « refus répétés »** : un refus (garde-fou `I2C_FL_RECAL_MAX_DELTA_C`
+    ou `I2C_FL_RECAL_MAX_ABS_OFFSET_C`) peut se reproduire à chaque cycle de
+    mesure tant que les conditions nocturnes restent réunies ; la notification
+    push correspondante est donc limitée à une fois par jour calendaire
+    (compteur persisté dans `/root/i2c-FL-calibration.json`). Si le refus se
+    répète `I2C_FL_RECAL_NOTABLE_STREAK` nuits d'affilée sans aucun
+    ré-étalonnage réussi, la même alerte dédiée que ci-dessus se déclenche
+    (`HC3_RECAL_ISSUE_VAR`) : un ré-étalonnage MANUEL est probablement
+    nécessaire. Le compteur revient à 0 dès qu'un ré-étalonnage (AUTO ou
+    MANUEL) est à nouveau appliqué avec succès.
 - **Alerte pH hors plage sûre** : si le pH mesuré sort de
   `I2C_FL_PH_MIN`–`I2C_FL_PH_MAX` pendant `I2C_FL_FAIL_ALERT` cycles
   consécutifs, une alerte est journalisée (et optionnellement poussée vers
@@ -175,6 +185,30 @@ tronquée), la validation de plage, le chargement de l'étalonnage, l'ordre des
 sondes et l'envoi HC3 (mocké).
 
 ## Journal des évolutions
+
+- **2026-12-19** :
+  - **Ré-étalonnage AUTO de Tout bloqué silencieusement depuis le 09/11**
+    (diagnostiqué ce jour) : la panne PT1000 de début novembre avait poussé
+    l'offset de Tout à +12,42 °C avant d'être détectée ; une fois la sonde
+    revenue à des lectures brutes normales, la correction nécessaire pour
+    revenir sur Tin (~-19 °C) dépassait le garde-fou `I2C_FL_RECAL_MAX_DELTA_C`
+    (8 °C), refusant le recalage **à chaque cycle, chaque nuit, pendant 40
+    jours** sans qu'aucune alerte dédiée ne se déclenche (seule l'alerte des
+    *corrections appliquées* répétées existait ; un refus répété n'était pas
+    suivi). Débloqué par un ré-étalonnage MANUEL (`PoolRecalManuel`) : offset
+    Tout -7,217 (Tin=Tout=10,61 °C). `I2C_FL_RECAL_MAX_ABS_OFFSET_C` relevé de
+    6 à 9 °C (`/etc/default/i2c-fl`) pour laisser de la marge à ce nouvel
+    offset de repos lors des prochains recalages AUTO.
+  - **Nouveau suivi des refus consécutifs** (`_register_recal_refusal` /
+    `_reset_recal_refusal_streak`) pour éviter la récidive silencieuse
+    ci-dessus : la notification push de refus est désormais limitée à une
+    fois par jour calendaire (au lieu d'une fois par cycle de mesure, ~tous
+    les `I2C_FL_INTERVAL_S`), et un refus qui persiste `I2C_FL_RECAL_NOTABLE_STREAK`
+    nuits d'affilée déclenche la même alerte dédiée que les corrections
+    notables répétées (`HC3_RECAL_ISSUE_VAR`). Compteur persisté dans
+    `/root/i2c-FL-calibration.json` (`refused_streak` / `last_refusal_date`),
+    remis à 0 dès qu'un ré-étalonnage réussit à nouveau. Tests unitaires
+    ajoutés dans `tests/test_recalibration.py`.
 
 - **2026-11-11** :
   - **Panne matérielle sonde Tout (RTD 102) diagnostiquée** : lectures -1023

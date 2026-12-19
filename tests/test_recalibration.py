@@ -139,5 +139,84 @@ class TestPerformRecalibration(unittest.TestCase):
         self.assertEqual(streak3, 0)
 
 
+class TestRecalRefusalStreak(unittest.TestCase):
+    """Le refus AUTO d'un re-etalonnage (garde-fou de securite) peut se
+    reproduire a chaque cycle de mesure tant que les conditions nocturnes
+    restent reunies : le compteur de refus consecutifs ne doit avancer qu'une
+    fois par jour calendaire, et revenir a zero des qu'une correction est a
+    nouveau appliquee avec succes (cf. regression du 19/12/2026 : un refus
+    reste bloque silencieusement 40 jours faute d'un tel suivi)."""
+
+    def setUp(self):
+        self._orig_path = i2c_fl._CALIBRATION_STATE_PATH
+        fd, self._tmp_path = tempfile.mkstemp(suffix=".json")
+        os.close(fd)
+        os.remove(self._tmp_path)
+        i2c_fl._CALIBRATION_STATE_PATH = self._tmp_path
+
+    def tearDown(self):
+        i2c_fl._CALIBRATION_STATE_PATH = self._orig_path
+        for path in (self._tmp_path, self._tmp_path + ".tmp"):
+            if os.path.exists(path):
+                os.remove(path)
+
+    def _refused_streak(self):
+        return (i2c_fl._load_calibration_state() or {}).get("refused_streak", 0)
+
+    def test_refus_repete_meme_jour_ne_compte_qu_une_fois(self):
+        etalonnage = [0.0, -1.82, 0.0]
+        for _ in range(5):
+            applied, streak = i2c_fl._perform_recalibration(
+                etalonnage, tin_calibree=28.0, tout_calibree=40.0, reason="AUTO",
+                max_delta_c=8.0, enforce_max=True, heure_actuelle="2026-12-18 23:45:00",
+            )
+            self.assertFalse(applied)
+            self.assertIsNone(streak)
+        self.assertEqual(self._refused_streak(), 1)
+
+    def test_refus_jours_consecutifs_incremente(self):
+        etalonnage = [0.0, -1.82, 0.0]
+        i2c_fl._perform_recalibration(
+            etalonnage, tin_calibree=28.0, tout_calibree=40.0, reason="AUTO",
+            max_delta_c=8.0, enforce_max=True, heure_actuelle="2026-12-18 23:45:00",
+        )
+        i2c_fl._perform_recalibration(
+            etalonnage, tin_calibree=28.0, tout_calibree=40.0, reason="AUTO",
+            max_delta_c=8.0, enforce_max=True, heure_actuelle="2026-12-19 03:30:00",
+        )
+        self.assertEqual(self._refused_streak(), 2)
+
+    def test_refus_plafond_absolu_compte_aussi(self):
+        etalonnage = [0.0, -1.82, 10.0]
+        applied, streak = i2c_fl._perform_recalibration(
+            etalonnage, tin_calibree=28.0, tout_calibree=22.0, reason="AUTO",
+            max_delta_c=8.0, enforce_max=True, heure_actuelle="2026-12-18 23:45:00",
+            max_abs_offset_c=6.0,
+        )
+        self.assertFalse(applied)
+        self.assertIsNone(streak)
+        self.assertEqual(self._refused_streak(), 1)
+
+    def test_succes_remet_le_compteur_de_refus_a_zero(self):
+        etalonnage = [0.0, -1.82, 0.0]
+        i2c_fl._perform_recalibration(
+            etalonnage, tin_calibree=28.0, tout_calibree=40.0, reason="AUTO",
+            max_delta_c=8.0, enforce_max=True, heure_actuelle="2026-12-18 23:45:00",
+        )
+        i2c_fl._perform_recalibration(
+            etalonnage, tin_calibree=28.0, tout_calibree=40.0, reason="AUTO",
+            max_delta_c=8.0, enforce_max=True, heure_actuelle="2026-12-19 03:30:00",
+        )
+        self.assertEqual(self._refused_streak(), 2)
+        # Un re-etalonnage MANUEL (hors garde-fou) debloque la situation.
+        applied, _streak = i2c_fl._perform_recalibration(
+            etalonnage, tin_calibree=28.0, tout_calibree=40.0, reason="MANUEL",
+            max_delta_c=8.0, enforce_max=False, heure_actuelle="2026-12-19 10:00:00",
+            pump_on=False,
+        )
+        self.assertTrue(applied)
+        self.assertEqual(self._refused_streak(), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

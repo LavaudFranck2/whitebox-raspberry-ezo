@@ -861,6 +861,55 @@ def _set_recal_issue_flag(active: bool) -> None:
         logger.error("Impossible d'ecrire l'etat de calibration (%s): %s", _CALIBRATION_STATE_PATH, exc)
 
 
+def _register_recal_refusal(heure_actuelle: str) -> None:
+    # Compte les refus AUTOMATIQUES consecutifs de re-etalonnage de Tout, a
+    # raison d'un increment par jour calendaire (et non par cycle de mesure :
+    # un refus peut se reproduire toutes les I2C_FL_INTERVAL_S secondes tant
+    # que les conditions nocturnes restent reunies, ce qui noierait
+    # l'utilisateur sous les notifications si on notifiait a chaque fois).
+    # Persiste pour survivre aux redemarrages du service ; remis a zero par
+    # _reset_recal_refusal_streak des qu'un re-etalonnage (AUTO ou MANUEL)
+    # est a nouveau applique avec succes (cf. appelant dans main() pour
+    # l'alerte dediee au-dela d'un certain nombre de jours consecutifs).
+    state = _load_calibration_state() or {}
+    today = heure_actuelle[:10]  # "YYYY-MM-DD HH:MM:SS" -> "YYYY-MM-DD"
+    if state.get("last_refusal_date") == today:
+        return
+    state["refused_streak"] = state.get("refused_streak", 0) + 1
+    state["last_refusal_date"] = today
+    tmp_path = _CALIBRATION_STATE_PATH + ".tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2)
+        os.replace(tmp_path, _CALIBRATION_STATE_PATH)
+    except OSError as exc:
+        logger.error("Impossible d'ecrire l'etat de calibration (%s): %s", _CALIBRATION_STATE_PATH, exc)
+    send_hc3_push(
+        "Re-etalonnage refuse i2c-fl",
+        f"Re-etalonnage AUTOMATIQUE de Tout refuse {state['refused_streak']} jour(s) consecutif(s) "
+        "par un garde-fou de securite : verifier la sonde Tout, un re-etalonnage MANUEL "
+        "(variable HC3 dediee) est probablement necessaire.",
+    )
+
+
+def _reset_recal_refusal_streak() -> None:
+    # Remet a zero le compteur de refus consecutifs : appele des qu'un
+    # re-etalonnage de Tout est a nouveau applique avec succes (AUTO ou
+    # MANUEL), preuve que le blocage est leve.
+    state = _load_calibration_state() or {}
+    if not state.get("refused_streak") and "last_refusal_date" not in state:
+        return
+    state["refused_streak"] = 0
+    state.pop("last_refusal_date", None)
+    tmp_path = _CALIBRATION_STATE_PATH + ".tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2)
+        os.replace(tmp_path, _CALIBRATION_STATE_PATH)
+    except OSError as exc:
+        logger.error("Impossible d'ecrire l'etat de calibration (%s): %s", _CALIBRATION_STATE_PATH, exc)
+
+
 def _parse_hhmm(text: str, default_hour: int, default_minute: int) -> datetime.time:
     try:
         hh, mm = text.strip().split(":")
@@ -924,11 +973,7 @@ def _perform_recalibration(
             tin_calibree,
             tout_calibree,
         )
-        send_hc3_push(
-            "Re-etalonnage refuse i2c-fl",
-            f"Correction de {correction:.2f} C sur Tout refusee (seuil {max_delta_c:.2f} C, "
-            f"Tin={tin_calibree:.2f} Tout={tout_calibree:.2f}) : verifier la sonde Tout.",
-        )
+        _register_recal_refusal(heure_actuelle)
         return False, None
 
     # Garde-fou sur l'offset ABSOLU resultant (mode auto uniquement) : des
@@ -946,12 +991,7 @@ def _perform_recalibration(
             tin_calibree,
             tout_calibree,
         )
-        send_hc3_push(
-            "Re-etalonnage refuse i2c-fl",
-            f"Offset Tout resultant de {nouveau:.2f} C au-dela du plafond absolu "
-            f"{max_abs_offset_c:.2f} C : sonde Tout probablement en panne, verifier/remplacer "
-            f"puis re-etalonner manuellement.",
-        )
+        _register_recal_refusal(heure_actuelle)
         return False, None
 
     if reason == "MANUEL" and pump_on is not False:
@@ -980,6 +1020,7 @@ def _perform_recalibration(
     streak = _save_calibration_state(
         nouveau, reason, heure_actuelle, notable=notable, track_streak=(reason == "AUTO")
     )
+    _reset_recal_refusal_streak()
     return True, streak
 
 
@@ -1871,6 +1912,32 @@ def main():
                                     "Alerte re-etalonnage i2c-fl",
                                     "Corrections de calibrage Tout revenues a une amplitude normale.",
                                 )
+                    elif alert_enabled["recal"] and not recal_issue_active:
+                        # Refuse par un garde-fou (cf. _perform_recalibration) : contrairement
+                        # a une correction appliquee mais demesuree (cas ci-dessus), ici AUCUNE
+                        # correction n'a lieu, nuit apres nuit, tant qu'une intervention
+                        # manuelle ne vient pas debloquer la situation. _register_recal_refusal
+                        # persiste un compteur par jour calendaire (et notifie une fois par
+                        # jour) ; on l'escalade ici en alerte dediee au-dela du meme seuil que
+                        # les corrections notables repetees.
+                        refused_streak = (_load_calibration_state() or {}).get("refused_streak", 0)
+                        if refused_streak >= recal_notable_streak_threshold:
+                            recal_issue_active = True
+                            logger.error(
+                                "ALERTE: re-etalonnage AUTOMATIQUE de Tout refuse %d jours "
+                                "consecutifs par un garde-fou de securite : intervention "
+                                "MANUELLE probablement necessaire.",
+                                refused_streak,
+                            )
+                            _set_recal_issue_flag(True)
+                            if recal_issue_var:
+                                send_HC3(recal_issue_var, "1", 0)
+                            send_hc3_push(
+                                "Alerte re-etalonnage i2c-fl",
+                                f"{refused_streak} nuits consecutives sans re-etalonnage "
+                                "automatique reussi (refuse par un garde-fou de securite) : "
+                                "verifier la sonde Tout et envisager un re-etalonnage MANUEL.",
+                            )
 
                 # --- Etat de sante publie sur HC3 (fraicheur + diagnostic) ---
                 # Mis a jour a chaque changement d'etat et au minimum toutes les
